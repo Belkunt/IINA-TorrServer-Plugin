@@ -413,18 +413,6 @@
       font-size: 12px;
     }
 
-    .register-handler-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-      margin: 8px 0;
-    }
-
-    .register-handler-row .sub {
-      min-height: 16px;
-    }
-
     .settings-actions {
       display: flex;
       align-items: center;
@@ -791,16 +779,14 @@
       <label class="check"><input type="checkbox" id="chk-ask-multiple" /> Спрашивать файл при нескольких видео</label>
       <label class="check"><input type="checkbox" id="chk-open-on-start" /> Загружать при запуске IINA</label>
       <div class="sub" style="margin-top: -4px">Открывать окно TorrServer при запуске IINA и при закрытии окна плеера после просмотра.</div>
-      <div class="register-handler-row">
-        <button id="btn-register-torrent" type="button">Назначить для .torrent</button>
-        <span class="sub" id="register-torrent-status"></span>
-      </div>
       <div class="settings-actions">
         <span class="sub" id="settings-note"></span>
         <div class="spacer"></div>
+        <button id="btn-register-torrent" type="button">Назначить для .torrent</button>
         <button id="btn-settings-cancel">Отмена</button>
         <button class="primary" id="btn-settings-save">Сохранить</button>
       </div>
+      <div class="sub" id="register-torrent-status" style="margin-top: 4px"></div>
     </div>
 
     <div class="banner" id="list-error"></div>
