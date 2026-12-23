@@ -1,8 +1,8 @@
 {
   "name": "TorrServer",
   "identifier": "com.oleg.iina-torrserver",
-  "version": "1.0.1",
-  "ghVersion": 2,
+  "version": "1.1.0",
+  "ghVersion": 3,
   "description": "Загружает .torrent в TorrServer и открывает онлайн-просмотр в IINA. Поддержка нескольких серверов TorrServer (общий список торрентов со всех серверов), единое окно TorrServer из меню «Плагины → TorrServer → Открыть TorrServer…», окно прогресса, опция «Загружать при запуске IINA». Работает при открытии .torrent из Finder и перетаскивании в IINA.",
   "author": {
     "name": "Oleg"

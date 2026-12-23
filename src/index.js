@@ -8,7 +8,7 @@
  * Меню «Плагины → TorrServer» и окно списка торрентов реализованы в global-входе (global.js).
  */
 
-const { core, event, global: iinaGlobal, mpv, preferences, standaloneWindow, utils } = iina;
+const { core, event, file, global: iinaGlobal, mpv, playlist, preferences, standaloneWindow, utils } = iina;
 const lib = require("./core.js");
 
 const PLUGIN = "torrserver";
@@ -19,6 +19,10 @@ let inFlight = false;
 let lastAttempt = { source: "", at: 0, ok: false };
 // Ожидание фактического старта воспроизведения (событие iina.file-loaded).
 let pendingPlay = null;
+let currentFileLoaded = false;
+let externalPlaylistPlan = null;
+const PLAYER_SESSION_ID = "p-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e9).toString(36);
+const lastMarkedViewed = {};
 
 // Standalone-окно прогресса (ui.html) для текущего окна плеера.
 let uiInitialized = false;
@@ -289,7 +293,12 @@ async function buildPlaybackTarget(parsed) {
 
   const playUrl = lib.buildPlayUrl(base, status.hash, chosen.id);
   const title = lib.buildStreamTitle(status.name || status.title, chosen.path);
-  return { playUrl: playUrl, title: title, file: chosen, status: status };
+  // Если «Спрашивать файл при нескольких видео» выключено — все медиафайлы торрента
+  // добавляются в плейлист IINA в порядке торрента.
+  const playlistPlan = (!boolPref("ask_on_multiple", false) && picked.mediaFiles.length > 1)
+    ? lib.buildPlaylistEntries(base, status.hash, picked.mediaFiles, chosen.id)
+    : null;
+  return { playUrl: playUrl, title: title, file: chosen, status: status, playlistPlan: playlistPlan };
 }
 
 /* ------------------------------------------------------------------ */
@@ -303,6 +312,197 @@ function clearPendingPlayback() {
   pendingPlay = null;
 }
 
+function takePendingPlaylistPlan(source) {
+  if (!source || typeof file === "undefined" || !file || typeof file.list !== "function") return null;
+  let items = [];
+  try {
+    items = file.list("@data/") || [];
+  } catch (_) {
+    return null;
+  }
+  const now = Date.now();
+  for (let i = 0; i < items.length; i++) {
+    const name = String((items[i] && items[i].filename) || "");
+    if (name.indexOf("pending-playlist-") !== 0 || !/\.json$/.test(name)) continue;
+    const rel = "@data/" + name;
+    let content = null;
+    try { content = file.read(rel); } catch (_) { content = null; }
+    if (!content) continue;
+    let data = null;
+    try { data = JSON.parse(String(content)); } catch (_) { data = null; }
+    const at = Number(data && data.at);
+    const stale = isFinite(at) && at > 0 && now - at > 10 * 60 * 1000;
+    if (!data || !data.url || !data.plan || stale) {
+      if (stale || !data) { try { file.delete(rel); } catch (_) {} }
+      continue;
+    }
+    if (String(data.url) === String(source)) {
+      try { file.delete(rel); } catch (_) {}
+      return data.plan;
+    }
+  }
+  return null;
+}
+
+function emitLifecycleEvent(type) {
+  try {
+    if (typeof file === "undefined" || !file || typeof file.write !== "function") return;
+    const name = "@data/torr-evt-" + Date.now() + "-" + Math.floor(Math.random() * 1e6).toString(36) + ".json";
+    file.write(name, JSON.stringify({ type: String(type), id: PLAYER_SESSION_ID, at: Date.now() }));
+  } catch (error) {
+    logError("lifecycle event " + type + ": " + getErrorMessage(error));
+  }
+}
+
+function markViewedFromUrl(url) {
+  const parsed = lib.parseStreamSource(url);
+  if (!parsed || !parsed.hash || !parsed.fileId) return;
+  const key = parsed.server + "|" + parsed.hash + "|" + parsed.fileId;
+  if (lastMarkedViewed[key]) return;
+  lastMarkedViewed[key] = true;
+  try {
+    const args = lib.buildViewedSetArgs(parsed.server, parsed.hash, parsed.fileId, 0);
+    const promise = utils.exec("/usr/bin/curl", args);
+    if (promise && typeof promise.catch === "function") {
+      promise.catch(function (error) {
+        logError("viewed mark: " + getErrorMessage(error));
+      });
+    }
+  } catch (error) {
+    logError("viewed mark: " + getErrorMessage(error));
+  }
+}
+
+function setLoadingMediaTitle(title) {
+  if (!title) return;
+  try {
+    // mpv 0.41: playlist/N/title только для чтения; заголовок текущей записи задаём
+    // через force-media-title — mpv по METADATA_UPDATE запишет его в playlist-entry title.
+    mpv.set("file-local-options/force-media-title", String(title));
+  } catch (error) {
+    logError("force-media-title: " + getErrorMessage(error));
+  }
+}
+
+function m3uPlaylistContent(entries) {
+  let out = "#EXTM3U\n";
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i] || {};
+    if (!e.url) continue;
+    let title = String(e.title || "");
+    title = title.replace(/[\r\n]+/g, " ").trim();
+    out += "#EXTINF:-1," + title + "\n" + e.url + "\n";
+  }
+  return out;
+}
+
+function insertEntriesViaM3u(entries, insertIndex, tag) {
+  if (!entries || !entries.length) return true;
+  if (typeof file === "undefined" || !file || typeof file.write !== "function" ||
+      typeof utils === "undefined" || !utils || typeof utils.resolvePath !== "function") {
+    logError("файловый API IINA недоступен для плейлиста");
+    return false;
+  }
+  const rel = "@tmp/torrserver-" + tag + "-" + Date.now() + "-" +
+    Math.floor(Math.random() * 1e6).toString(36) + ".m3u";
+  const content = m3uPlaylistContent(entries);
+  try {
+    file.write(rel, content);
+    const abs = utils.resolvePath(rel);
+    if (!abs) {
+      logError("insertEntriesViaM3u: resolvePath вернул пустой путь");
+      return false;
+    }
+    mpv.command("loadlist", [abs, "insert-at", String(insertIndex)]);
+    log("playlist: loadlist insert-at " + insertIndex + " (" + entries.length + " item(s))");
+    try {
+      if (typeof file.delete === "function") file.delete(rel);
+    } catch (_) {
+      // временный файл в @tmp; не критично
+    }
+    return true;
+  } catch (error) {
+    logError("loadlist: " + getErrorMessage(error));
+    return false;
+  }
+}
+
+function applyPlaylistPlan(plan) {
+  if (!plan || !Array.isArray(plan.entries) || plan.entries.length < 2) return;
+  if (typeof playlist === "undefined" || !playlist || typeof playlist.list !== "function") {
+    logError("playlist API недоступно");
+    return;
+  }
+  const entries = plan.entries.filter(function (e) { return e && typeof e.url === "string" && e.url; });
+  const chosenIndex = Number.isInteger(plan.chosenIndex) ? plan.chosenIndex : -1;
+  let list = [];
+  try {
+    list = playlist.list() || [];
+  } catch (error) {
+    logError("playlist.list: " + getErrorMessage(error));
+  }
+  const existing = {};
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].filename) existing[String(list[i].filename)] = true;
+  }
+  let currentPos = -1;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].isPlaying) { currentPos = i; break; }
+  }
+  if (currentPos < 0) {
+    try { currentPos = Math.round(mpv.getNumber("playlist-playing-pos")); } catch (_) { currentPos = -1; }
+  }
+  const chosenEntry = (chosenIndex >= 0 && chosenIndex < entries.length) ? entries[chosenIndex] : null;
+  if (chosenEntry) setLoadingMediaTitle(chosenEntry.title);
+
+  if (chosenIndex < 0 || !chosenEntry || currentPos < 0) {
+    // Запасной путь: добавить отсутствующие файлы в порядке торрента в конец
+    const rest = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (existing[e.url]) continue;
+      rest.push(e);
+      existing[e.url] = true;
+    }
+    if (rest.length) insertEntriesViaM3u(rest, 0x7fffffff, "append");
+    try { if (typeof playlist.add === "function") playlist.add([], -1); } catch (_) { /* ignore */ }
+    return;
+  }
+
+  const before = [];
+  for (let i = 0; i < chosenIndex; i++) {
+    const e = entries[i];
+    if (!e || existing[e.url]) continue;
+    before.push(e);
+    existing[e.url] = true;
+  }
+  const after = [];
+  for (let i = chosenIndex + 1; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e || existing[e.url]) continue;
+    after.push(e);
+    existing[e.url] = true;
+  }
+
+  // Файлы до выбранного — перед текущей записью; после выбранного — сразу за ней.
+  // Титлы записей берутся из #EXTINF (mpv 0.41 не позволяет менять playlist/N/title).
+  let beforeAdded = 0;
+  if (before.length) {
+    if (insertEntriesViaM3u(before, currentPos, "before")) beforeAdded = before.length;
+  }
+  const chosenFinalPos = currentPos + beforeAdded;
+  if (after.length) {
+    insertEntriesViaM3u(after, chosenFinalPos + 1, "after");
+  }
+  // Обновить кэш плейлиста IINA и уведомить UI (пустой add вызывает getPlaylist + iinaPlaylistChanged)
+  try {
+    if (typeof playlist.add === "function") playlist.add([], -1);
+  } catch (error) {
+    logError("playlist refresh: " + getErrorMessage(error));
+  }
+  log("playlist: applied plan in torrent order (" + entries.length + " item(s))");
+}
+
 function finishPendingPlayback(ok) {
   const p = pendingPlay;
   if (!p) return;
@@ -311,6 +511,9 @@ function finishPendingPlayback(ok) {
   if (ok) {
     osd("TorrServer: " + lib.basename(p.file.path));
     log("playback started " + p.playUrl);
+    if (p.playlistPlan) {
+      applyPlaylistPlan(p.playlistPlan);
+    }
   } else {
     log("playback not started / ended " + p.playUrl);
   }
@@ -318,7 +521,13 @@ function finishPendingPlayback(ok) {
 
 function beginPendingPlayback(target) {
   clearPendingPlayback();
-  pendingPlay = { playUrl: target.playUrl, title: target.title, file: target.file, timerId: null };
+  pendingPlay = {
+    playUrl: target.playUrl,
+    title: target.title,
+    file: target.file,
+    playlistPlan: target.playlistPlan || null,
+    timerId: null,
+  };
   pendingPlay.timerId = setTimeout(function () {
     if (pendingPlay && pendingPlay.playUrl === target.playUrl) {
       log("stream load timeout: closing progress window");
@@ -366,10 +575,13 @@ async function tryHandle(source, mode) {
 
     const target = await buildPlaybackTarget(parsed);
 
+    // Имя текущей записи: при плейлисте — по имени файла (mpv пишет его в playlist-entry title),
+    // иначе — название торрента с именем файла.
+    const mediaTitle = target.playlistPlan ? lib.basename(target.file.path) : target.title;
     try {
       if (mode === "rewrite") {
         mpv.set("stream-open-filename", target.playUrl);
-        mpv.set("file-local-options/force-media-title", target.title);
+        mpv.set("file-local-options/force-media-title", mediaTitle);
       } else {
         mpv.command("loadfile", [target.playUrl, "replace"]);
       }
@@ -406,6 +618,18 @@ function setupHooks() {
       const source = currentSource();
       if (lib.parseTorrentSource(source)) {
         await tryHandle(source, "rewrite");
+      } else {
+        if (!externalPlaylistPlan && lib.parseStreamSource(source)) {
+          const pendingPlan = takePendingPlaylistPlan(source);
+          if (pendingPlan) externalPlaylistPlan = pendingPlan;
+        }
+        if (externalPlaylistPlan) {
+          const ci = Number.isInteger(externalPlaylistPlan.chosenIndex) ? externalPlaylistPlan.chosenIndex : -1;
+          const entries = Array.isArray(externalPlaylistPlan.entries) ? externalPlaylistPlan.entries : [];
+          if (ci >= 0 && entries[ci] && entries[ci].title) {
+            setLoadingMediaTitle(entries[ci].title);
+          }
+        }
       }
     } catch (error) {
       logError("on_load: " + getErrorMessage(error));
@@ -427,8 +651,17 @@ function setupHooks() {
     }
   });
 
-  safeEventOn("iina.file-loaded", function () {
+  safeEventOn("iina.file-loaded", function (urlArg) {
+    currentFileLoaded = true;
+    // Отмечаем файл просмотренным в TorrServer (POST /viewed action=set).
+    if (pendingPlay && pendingPlay.playUrl) markViewedFromUrl(pendingPlay.playUrl);
+    if (typeof urlArg === "string" && urlArg) markViewedFromUrl(urlArg);
     if (pendingPlay) finishPendingPlayback(true);
+    if (externalPlaylistPlan) {
+      const plan = externalPlaylistPlan;
+      externalPlaylistPlan = null;
+      applyPlaylistPlan(plan);
+    }
   });
   safeEventOn("mpv.end-file", function () {
     if (pendingPlay) finishPendingPlayback(false);
@@ -438,11 +671,7 @@ function setupHooks() {
     // «Загружать при запуске IINA»: сообщаем global-входу о закрытии окна плеера,
     // чтобы после просмотра открыть окно TorrServer.
     if (boolPref("open_on_start", false)) {
-      try {
-        iinaGlobal.postMessage("torrserver:player-window-closed", {});
-      } catch (error) {
-        logError("player-window-closed: " + getErrorMessage(error));
-      }
+      emitLifecycleEvent("player-window-closed");
     }
   });
 }
@@ -457,24 +686,33 @@ function safeEventOn(name, callback) {
 
 setupHooks();
 
+// Сообщение от global-входа: добавить URL в плейлист этого окна плеера (после загрузки файла).
+try {
+  if (iinaGlobal && typeof iinaGlobal.onMessage === "function") {
+    iinaGlobal.onMessage("torrserver:playlist-add", function (data) {
+      const plan = data && data.plan ? data.plan : null;
+      if (!plan || !Array.isArray(plan.entries) || !plan.entries.length) return;
+      if (currentFileLoaded) {
+        applyPlaylistPlan(plan);
+      } else {
+        externalPlaylistPlan = plan;
+      }
+    });
+  }
+} catch (error) {
+  logError("global.onMessage: " + getErrorMessage(error));
+}
+
 // Окно плеера открыто — сообщаем global-входу (для «Загружать при запуске IINA»:
 // пока открыто окно плеера, окно TorrServer не показывается).
 safeEventOn("iina.window-loaded", function () {
-  try {
-    iinaGlobal.postMessage("torrserver:player-registered", {});
-  } catch (error) {
-    logError("player-registered: " + getErrorMessage(error));
-  }
+  emitLifecycleEvent("player-registered");
 });
 
 // При завершении IINA player core останавливает mpv (mpv.shutdown) — сообщаем global-входу,
 // чтобы он не открывал окно TorrServer в процессе выхода из приложения.
 safeEventOn("mpv.shutdown", function () {
-  try {
-    iinaGlobal.postMessage("torrserver:app-terminating", {});
-  } catch (error) {
-    logError("app-terminating: " + getErrorMessage(error));
-  }
+  emitLifecycleEvent("app-terminating");
 });
 
 log("plugin loaded");

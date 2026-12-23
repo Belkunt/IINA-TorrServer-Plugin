@@ -187,6 +187,73 @@ function buildPlayUrl(serverUrl, hash, id) {
   return base + "/play/" + encodeURIComponent(String(hash)) + "/" + encodeURIComponent(String(id));
 }
 
+/**
+ * URL потока TorrServer с именем файла в пути (для элементов плейлиста IINA —
+ * заголовок берётся из имени файла): /stream/<filename>?link=<hash>&index=<id>&play
+ */
+function buildStreamFileUrl(serverUrl, hash, id, filePath) {
+  const base = normalizeServerUrl(serverUrl);
+  const name = basename(filePath);
+  return base + "/stream/" + encodeURIComponent(name) +
+    "?link=" + encodeURIComponent(String(hash)) +
+    "&index=" + encodeURIComponent(String(id)) + "&play";
+}
+
+/**
+ * Список URL остальных медиафайлов торрента для плейлиста IINA (кроме выбранного файла).
+ */
+function buildPlaylistUrls(serverUrl, hash, mediaFiles, excludeId) {
+  const list = Array.isArray(mediaFiles) ? mediaFiles : [];
+  const excl = excludeId === undefined || excludeId === null ? "" : String(excludeId);
+  const out = [];
+  // Порядок записей — как в торренте (по порядку файлов).
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f || f.id === undefined || f.id === null) continue;
+    if (excl && String(f.id) === excl) continue;
+    out.push(buildStreamFileUrl(serverUrl, hash, f.id, f.path));
+  }
+  return out;
+}
+
+/**
+ * План плейлиста: все медиафайлы торрента в порядке торрента, с отметкой выбранного файла.
+ * { chosenIndex, entries: [{ id, url, title, chosen }] }
+ */
+function buildPlaylistEntries(serverUrl, hash, mediaFiles, chosenId) {
+  const list = Array.isArray(mediaFiles) ? mediaFiles : [];
+  const excl = chosenId === undefined || chosenId === null ? "" : String(chosenId);
+  const entries = [];
+  let chosenIndex = -1;
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f || f.id === undefined || f.id === null) continue;
+    const isChosen = !!excl && String(f.id) === excl;
+    entries.push({
+      id: f.id,
+      url: buildStreamFileUrl(serverUrl, hash, f.id, f.path),
+      title: basename(f.path),
+      chosen: isChosen,
+    });
+    if (isChosen) chosenIndex = entries.length - 1;
+  }
+  return { chosenIndex: chosenIndex, entries: entries };
+}
+
+/** Имя записи плейлиста по имени файла из URL /stream/<имя>?... (или из пути URL). */
+function playlistTitleFromUrl(url) {
+  const s = String(url == null ? "" : url);
+  const m = s.match(/\/stream\/([^?#]+)/);
+  if (m && m[1]) {
+    try {
+      return decodeURIComponent(m[1]);
+    } catch (_) {
+      return m[1];
+    }
+  }
+  return basename(s.split(/[?#]/)[0]);
+}
+
 function buildStreamTitle(name, filePath) {
   const fileName = basename(filePath);
   const baseTitle = String(name == null ? "" : name).trim();
@@ -268,6 +335,39 @@ function torrentStatusLabel(stat, fallback) {
  * Пустой ответ (TorrServer возвращает пустое тело при пустом списке в некоторых версиях)
  * и "[]" дают пустой массив. Результат отсортирован по времени добавления (новые сверху).
  */
+function normalizeTorrentFiles(rawFiles) {
+  const out = [];
+  const list = Array.isArray(rawFiles) ? rawFiles : [];
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f || typeof f.path !== "string" || f.id === undefined || f.id === null) continue;
+    const length = Number(f.length) || 0;
+    out.push({
+      id: f.id,
+      path: f.path,
+      length: length,
+      sizeLabel: formatBytes(length),
+      media: isVideoFile(f.path) || isAudioFile(f.path),
+    });
+  }
+  out.sort(function (a, b) { return Number(a.id) - Number(b.id); });
+  return out;
+}
+
+function rawFilesOfItem(item) {
+  if (Array.isArray(item.file_stats) && item.file_stats.length) return item.file_stats;
+  if (typeof item.data === "string") {
+    try {
+      const data = JSON.parse(item.data);
+      const files = data && data.TorrServer && data.TorrServer.Files;
+      if (Array.isArray(files)) return files;
+    } catch (_) {
+      // ignore
+    }
+  }
+  return [];
+}
+
 function parseTorrentsListResponse(text) {
   const raw = String(text == null ? "" : text).trim();
   if (!raw) return [];
@@ -299,6 +399,7 @@ function parseTorrentsListResponse(text) {
       pendingPeers: Number(item.pending_peers) || 0,
       category: item.category || "",
       timestamp: Number(item.timestamp) || 0,
+      files: normalizeTorrentFiles(rawFilesOfItem(item)),
     });
   }
   out.sort(function (a, b) {
@@ -385,6 +486,8 @@ function combineServerResults(results) {
         server: url,
         serverLabel: label,
         key: url + "|" + t.hash,
+        files: Array.isArray(t.files) ? t.files : [],
+        viewedFiles: t.viewedFiles && typeof t.viewedFiles === "object" ? t.viewedFiles : {},
       });
     }
   }
@@ -466,6 +569,28 @@ function formatWindowSize(width, height) {
   return Math.round(Number(width) || 0) + "x" + Math.round(Number(height) || 0);
 }
 
+/**
+ * Клиентская фильтрация списка торрентов: поиск по названию/заголовку/hash (все слова запроса)
+ * и фильтр по серверу (точное совпадение URL). Пустые query/server — без фильтрации.
+ */
+function filterTorrents(torrents, query, server) {
+  const list = Array.isArray(torrents) ? torrents : [];
+  const q = String(query == null ? "" : query).trim().toLowerCase();
+  const srv = String(server == null ? "" : server).trim();
+  const tokens = q ? q.split(/\s+/).filter(function (t) { return t.length > 0; }) : [];
+  if (!tokens.length && !srv) return list.slice();
+  return list.filter(function (t) {
+    if (!t) return false;
+    if (srv && String(t.server || "") !== srv) return false;
+    if (!tokens.length) return true;
+    const hay = ((t.name || "") + " " + (t.title || "") + " " + (t.hash || "")).toLowerCase();
+    for (let i = 0; i < tokens.length; i++) {
+      if (hay.indexOf(tokens[i]) < 0) return false;
+    }
+    return true;
+  });
+}
+
 function escapeAppleScriptString(s) {
   // Управляющие символы (в т.ч. переводы строк) заменяем пробелами: строка остаётся
   // однострочной литеральной строкой AppleScript; кавычки и слеши экранируем.
@@ -488,6 +613,212 @@ function buildChooseScript(promptText, items) {
   ].join("\n");
 }
 
+function parseStreamSource(url) {
+  const s = String(url == null ? "" : url).trim();
+  if (!s) return null;
+  const originMatch = s.match(/^(https?:\/\/[^\/?#]+)/i);
+  if (!originMatch) return null;
+  const server = normalizeServerUrl(originMatch[1]);
+  const withoutHash = s.split("#")[0];
+  const qIndex = withoutHash.indexOf("?");
+  const pathPart = qIndex >= 0 ? withoutHash.slice(0, qIndex) : withoutHash;
+  const query = qIndex >= 0 ? withoutHash.slice(qIndex + 1) : "";
+  let m = pathPart.match(/\/play\/([0-9a-fA-F]{40})\/(\d+)(?:\/|$)/);
+  if (m) {
+    return { server: server, hash: m[1].toLowerCase(), fileId: Number(m[2]) };
+  }
+  if (/\/stream(?:\/|$)/i.test(pathPart)) {
+    const link = query.match(/(?:^|&)link=([^&]+)/);
+    const index = query.match(/(?:^|&)index=(\d+)(?:&|$)/);
+    if (link && index) {
+      let hash = link[1];
+      try { hash = decodeURIComponent(hash); } catch (_) { /* как есть */ }
+      if (/^[0-9a-fA-F]{40}$/.test(hash)) {
+        return { server: server, hash: hash.toLowerCase(), fileId: Number(index[1]) };
+      }
+    }
+  }
+  return null;
+}
+
+function buildViewedListArgs(serverUrl, hash) {
+  const payload = { action: "list" };
+  if (hash) payload.hash = String(hash);
+  return [
+    "-sS", "-m", "8",
+    "-X", "POST",
+    "-H", "Content-Type: application/json",
+    "--data-binary", JSON.stringify(payload),
+    normalizeServerUrl(serverUrl) + "/viewed",
+  ];
+}
+
+function buildViewedSetArgs(serverUrl, hash, fileId, timecode) {
+  const payload = {
+    action: "set",
+    hash: String(hash || ""),
+    file_index: Number(fileId) || 0,
+    timecode: Number(timecode) || 0,
+  };
+  return [
+    "-sS", "-m", "8",
+    "-X", "POST",
+    "-H", "Content-Type: application/json",
+    "--data-binary", JSON.stringify(payload),
+    normalizeServerUrl(serverUrl) + "/viewed",
+  ];
+}
+
+/** Ответ /viewed action=list → { hash: { "<file_index>": true } } */
+function parseViewedResponse(text) {
+  const raw = String(text == null ? "" : text).trim();
+  const map = {};
+  if (!raw) return map;
+  let data = null;
+  try { data = JSON.parse(raw); } catch (_) { return map; }
+  const arr = Array.isArray(data) ? data : (data && Array.isArray(data.viewed) ? data.viewed : []);
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (!v || typeof v !== "object") continue;
+    const hash = typeof v.hash === "string" ? v.hash.toLowerCase() : "";
+    const idx = Number(v.file_index);
+    if (!hash || !isFinite(idx)) continue;
+    if (!map[hash]) map[hash] = {};
+    map[hash][String(Math.trunc(idx))] = true;
+  }
+  return map;
+}
+
+function sanitizeUiState(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const out = { search: "", serverFilter: "", activeKey: "", scrollTop: 0, expandedKeys: {}, selectedFilesByKey: {} };
+  if (typeof src.search === "string") out.search = src.search.slice(0, 200);
+  if (typeof src.serverFilter === "string") out.serverFilter = src.serverFilter.slice(0, 400);
+  if (typeof src.activeKey === "string") out.activeKey = src.activeKey.slice(0, 300);
+  if (isFinite(Number(src.scrollTop)) && Number(src.scrollTop) > 0) out.scrollTop = Math.round(Number(src.scrollTop));
+  if (src.expandedKeys && typeof src.expandedKeys === "object" && !Array.isArray(src.expandedKeys)) {
+    const keys = Object.keys(src.expandedKeys).slice(0, 500);
+    for (let i = 0; i < keys.length; i++) {
+      const k = String(keys[i]).slice(0, 300);
+      if (src.expandedKeys[keys[i]]) out.expandedKeys[k] = true;
+    }
+  }
+  if (src.selectedFilesByKey && typeof src.selectedFilesByKey === "object" && !Array.isArray(src.selectedFilesByKey)) {
+    const keys = Object.keys(src.selectedFilesByKey).slice(0, 300);
+    for (let i = 0; i < keys.length; i++) {
+      const sel = src.selectedFilesByKey[keys[i]];
+      if (!sel || typeof sel !== "object") continue;
+      const fids = Object.keys(sel).slice(0, 200);
+      const clean = {};
+      for (let j = 0; j < fids.length; j++) {
+        const fid = String(fids[j]);
+        if (!/^\d+$/.test(fid)) continue;
+        if (sel[fids[j]]) clean[fid] = true;
+      }
+      if (Object.keys(clean).length) out.selectedFilesByKey[String(keys[i]).slice(0, 300)] = clean;
+    }
+  }
+  return out;
+}
+
+function parseWindowGeometry(raw) {
+  let obj = raw;
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!s) return null;
+    try { obj = JSON.parse(s); } catch (_) { return null; }
+  }
+  if (!obj || typeof obj !== "object") return null;
+  const x = Number(obj.x), y = Number(obj.y), w = Number(obj.w), h = Number(obj.h);
+  if (![x, y, w, h].every(function (v) { return isFinite(v); })) return null;
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    w: Math.round(w),
+    h: Math.round(h),
+    screen: typeof obj.screen === "string" ? obj.screen : "",
+  };
+}
+
+function normalizeScreens(screens) {
+  const out = [];
+  const arr = Array.isArray(screens) ? screens : [];
+  for (let i = 0; i < arr.length; i++) {
+    const s = arr[i];
+    if (!s || typeof s !== "object") continue;
+    const x = Number(s.x), y = Number(s.y), width = Number(s.width), height = Number(s.height);
+    if (![x, y, width, height].every(function (v) { return isFinite(v); })) continue;
+    const vx = isFinite(Number(s.vx)) ? Number(s.vx) : x;
+    const vy = isFinite(Number(s.vy)) ? Number(s.vy) : y;
+    const vw = isFinite(Number(s.vw)) ? Number(s.vw) : width;
+    const vh = isFinite(Number(s.vh)) ? Number(s.vh) : height;
+    out.push({
+      name: typeof s.name === "string" ? s.name : "",
+      x: x, y: y, width: width, height: height,
+      vx: vx, vy: vy, vw: vw, vh: vh,
+    });
+  }
+  return out;
+}
+
+/**
+ * Рамка окна TorrServer: сохранить позицию на сохранённом экране, если он доступен;
+ * иначе (экран недоступен или сохранённой позиции нет) — отцентрировать на активном дисплее.
+ */
+function restoreWindowFrame(saved, screens, activeVisible) {
+  const parsed = parseWindowGeometry(saved);
+  const list = normalizeScreens(screens);
+  const defaultSize = { width: 820, height: 580 };
+  const clampSize = function (w, h) {
+    const p = parseWindowSize(formatWindowSize(Number(w) || defaultSize.width, Number(h) || defaultSize.height), defaultSize);
+    return { width: p.width, height: p.height };
+  };
+  let target = null;
+  if (parsed && parsed.screen) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].name === parsed.screen) { target = list[i]; break; }
+    }
+  }
+  let visible = null;
+  if (target) {
+    visible = { x: target.vx, y: target.vy, width: target.vw, height: target.vh };
+  } else if (activeVisible && typeof activeVisible === "object") {
+    const ax = Number(activeVisible.x), ay = Number(activeVisible.y);
+    const aw = Number(activeVisible.width), ah = Number(activeVisible.height);
+    if ([ax, ay, aw, ah].every(function (v) { return isFinite(v); }) && aw > 0 && ah > 0) {
+      visible = { x: ax, y: ay, width: aw, height: ah };
+    }
+  }
+  if (!visible) {
+    const fallbackSize = clampSize(parsed ? parsed.w : defaultSize.width, parsed ? parsed.h : defaultSize.height);
+    return {
+      width: fallbackSize.width,
+      height: fallbackSize.height,
+      x: 0,
+      y: 0,
+      screen: target ? target.name : "",
+    };
+  }
+  let size = clampSize(parsed ? parsed.w : defaultSize.width, parsed ? parsed.h : defaultSize.height);
+  size.width = Math.min(size.width, Math.max(320, Math.round(visible.width)));
+  size.height = Math.min(size.height, Math.max(240, Math.round(visible.height)));
+  const centered = centerWindowPosition(size.width, size.height, visible);
+  if (target && parsed && isFinite(parsed.x) && isFinite(parsed.y)) {
+    const maxX = visible.x + visible.width - size.width;
+    const maxY = visible.y + visible.height - size.height;
+    const x = Math.round(Math.min(Math.max(parsed.x, visible.x), Math.max(visible.x, maxX)));
+    const y = Math.round(Math.min(Math.max(parsed.y, visible.y), Math.max(visible.y, maxY)));
+    return { width: size.width, height: size.height, x: x, y: y, screen: target.name };
+  }
+  return {
+    width: size.width,
+    height: size.height,
+    x: centered.x,
+    y: centered.y,
+    screen: target ? target.name : "",
+  };
+}
+
 module.exports = {
   DEFAULT_SERVER_URL: DEFAULT_SERVER_URL,
   VIDEO_EXTENSIONS: VIDEO_EXTENSIONS,
@@ -508,6 +839,10 @@ module.exports = {
   pickMediaFile: pickMediaFile,
   buildPlayUrl: buildPlayUrl,
   buildStreamTitle: buildStreamTitle,
+  buildStreamFileUrl: buildStreamFileUrl,
+  buildPlaylistUrls: buildPlaylistUrls,
+  buildPlaylistEntries: buildPlaylistEntries,
+  playlistTitleFromUrl: playlistTitleFromUrl,
   formatBytes: formatBytes,
   formatFileChoiceLabel: formatFileChoiceLabel,
   curlQuoteFileArg: curlQuoteFileArg,
@@ -518,13 +853,23 @@ module.exports = {
   TORRENT_STAT_LABELS: TORRENT_STAT_LABELS,
   torrentStatusLabel: torrentStatusLabel,
   parseTorrentsListResponse: parseTorrentsListResponse,
+  normalizeTorrentFiles: normalizeTorrentFiles,
   parseServersList: parseServersList,
   serverLabel: serverLabel,
   redactUrl: redactUrl,
+  filterTorrents: filterTorrents,
   combineServerResults: combineServerResults,
   findEventEndpoint: findEventEndpoint,
   buildSwaggerArgs: buildSwaggerArgs,
   buildSseArgs: buildSseArgs,
+  parseStreamSource: parseStreamSource,
+  buildViewedListArgs: buildViewedListArgs,
+  buildViewedSetArgs: buildViewedSetArgs,
+  parseViewedResponse: parseViewedResponse,
+  sanitizeUiState: sanitizeUiState,
+  parseWindowGeometry: parseWindowGeometry,
+  normalizeScreens: normalizeScreens,
+  restoreWindowFrame: restoreWindowFrame,
   parseWindowSize: parseWindowSize,
   formatWindowSize: formatWindowSize,
   centerWindowPosition: centerWindowPosition,

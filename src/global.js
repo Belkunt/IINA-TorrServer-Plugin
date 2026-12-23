@@ -8,7 +8,7 @@
  * Перехват .torrent, открытого в плеере, выполняет основной вход (index.js).
  */
 
-const { global: globalAPI, menu, preferences, standaloneWindow, utils } = iina;
+const { file, global: globalAPI, menu, preferences, standaloneWindow, utils } = iina;
 const lib = require("./core.js");
 
 const PLUGIN = "torrserver";
@@ -22,6 +22,8 @@ let uiInitialized = false;
 let uiMode = null; // "progress" | "list" | null
 let lastUiMessage = null;
 let listBusyKey = "";
+let removingKey = "";
+let playlistBusyKey = "";
 let listState = { servers: [], torrents: [], loading: false, error: "", updatedAt: 0 };
 let inFlight = false;
 // Открытые окна плеера (регистрируются основным входом плагина каждого player core).
@@ -38,7 +40,17 @@ let chromeMeasured = false;
 let webviewReady = false;
 let ignoreResizeUntil = 0;
 let windowSizeSaveTimer = null;
+let windowGeometrySaveTimer = null;
+let lastSavedGeometryKey = "";
 let cachedScreenFrame = null;
+let cachedScreensInfo = null;
+// Состояние окна списка (поиск, фильтр, развёрнутые строки, выбранные файлы, активный элемент, прокрутка).
+let uiState = null;
+let uiStateSaveTimer = null;
+// События жизненного цикла от основного входа (файловая очередь в @data — без global postMessage,
+// который в IINA 1.5.1 падает при перезагрузке плагинов).
+const LIFECYCLE_POLL_MS = 250;
+let lifecyclePollTimer = null;
 // Прогрессивная загрузка списка и подписка на события TorrServer.
 let listGeneration = 0;
 let activeFetchResults = {};
@@ -107,6 +119,42 @@ function getServerUrl() {
   return getServers()[0];
 }
 
+function getUiState() {
+  if (uiState) return uiState;
+  let raw = null;
+  try {
+    const stored = preferences.get("ui_state");
+    if (stored) raw = JSON.parse(stored);
+  } catch (_) {
+    raw = null;
+  }
+  uiState = lib.sanitizeUiState(raw);
+  return uiState;
+}
+
+function setUiStateFromUi(payload) {
+  uiState = lib.sanitizeUiState(payload);
+  if (uiStateSaveTimer) clearTimeout(uiStateSaveTimer);
+  uiStateSaveTimer = setTimeout(function () {
+    uiStateSaveTimer = null;
+    flushUiState();
+  }, 300);
+}
+
+function flushUiState() {
+  if (uiStateSaveTimer) {
+    clearTimeout(uiStateSaveTimer);
+    uiStateSaveTimer = null;
+  }
+  if (!uiState) return;
+  try {
+    preferences.set("ui_state", JSON.stringify(uiState));
+    if (typeof preferences.sync === "function") preferences.sync();
+  } catch (error) {
+    logError("ui_state save: " + getErrorMessage(error));
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Standalone-окно (ui.html): прогресс и список торрентов              */
 /* ------------------------------------------------------------------ */
@@ -148,7 +196,12 @@ function ensureUi() {
     standaloneWindow.onMessage("ui-resized", function (payload) {
       handleWindowResized(payload);
     });
+    standaloneWindow.onMessage("ui-state", function (payload) {
+      setUiStateFromUi(payload);
+    });
     standaloneWindow.onMessage("ui-close", function () {
+      flushUiState();
+      stopGeometryPolling();
       stopEventSubscriptions();
     });
     standaloneWindow.onMessage("ui-refresh", function () {
@@ -165,6 +218,17 @@ function ensureUi() {
     });
     standaloneWindow.onMessage("ui-save-settings", function (payload) {
       saveSettingsFromUi(payload);
+    });
+    standaloneWindow.onMessage("ui-remove", function (payload) {
+      void removeTorrentFromList(payload && payload.hash, payload && payload.server);
+    });
+    standaloneWindow.onMessage("ui-add-playlist", function (payload) {
+      void addSelectedFilesToPlaylist(
+        payload && payload.hash,
+        payload && payload.server,
+        payload && payload.ids,
+        payload && payload.activeKey
+      );
     });
     uiInitialized = true;
     return true;
@@ -210,6 +274,7 @@ function uiProgress(stage, detail) {
 function uiCloseProgress() {
   if (uiMode !== "progress") return;
   uiMode = null;
+  stopGeometryPolling();
   try {
     standaloneWindow.close();
   } catch (error) {
@@ -266,30 +331,203 @@ async function getScreenVisibleFrame() {
   return null;
 }
 
+function buildScreensInfoScript() {
+  return "/*screensInfo*/ObjC.import(\"AppKit\");" +
+    "var out=[];var ss=$.NSScreen.screens;var n=ObjC.unwrap(ss.count);" +
+    "for(var i=0;i<n;i++){var s=ss.objectAtIndex(i);var f=s.frame;var v=s.visibleFrame;" +
+    "out.push({name:ObjC.unwrap(s.localizedName)||\"\",x:f.origin.x,y:f.origin.y,width:f.size.width,height:f.size.height," +
+    "vx:v.origin.x,vy:v.origin.y,vw:v.size.width,vh:v.size.height});}" +
+    "var act=$.NSScreen.mainScreen;var ml=$.NSEvent.mouseLocation;" +
+    "for(var j=0;j<n;j++){var s2=ss.objectAtIndex(j);var f2=s2.frame;" +
+    "if(ml.x>=f2.origin.x&&ml.x<=f2.origin.x+f2.size.width&&ml.y>=f2.origin.y&&ml.y<=f2.origin.y+f2.size.height){act=s2;break;}}" +
+    "var vf=act.visibleFrame;" +
+    "JSON.stringify({screens:out,active:{x:vf.origin.x,y:vf.origin.y,width:vf.size.width,height:vf.size.height}});";
+}
+
+async function getScreensInfo() {
+  try {
+    const res = await utils.exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", buildScreensInfoScript()]);
+    if (res && res.status === 0) {
+      const data = JSON.parse(String(res.stdout || "").trim());
+      if (data && Array.isArray(data.screens) && data.screens.length) {
+        cachedScreensInfo = {
+          screens: lib.normalizeScreens ? lib.normalizeScreens(data.screens) : data.screens,
+          active: data.active || null,
+        };
+        if (cachedScreensInfo.active) cachedScreenFrame = cachedScreensInfo.active;
+        return cachedScreensInfo;
+      }
+    }
+  } catch (error) {
+    logError("screens info: " + getErrorMessage(error));
+  }
+  return null;
+}
+
+function loadSavedWindowGeometry() {
+  let raw = "";
+  try {
+    raw = preferences.get("window_geometry");
+  } catch (_) {
+    raw = "";
+  }
+  return lib.parseWindowGeometry(raw);
+}
+
+function saveWindowGeometryDebounced(geom) {
+  if (!geom) return;
+  const key = [geom.x, geom.y, geom.w, geom.h, geom.screen || ""].join("|");
+  if (key === lastSavedGeometryKey) return;
+  lastSavedGeometryKey = key;
+  if (windowGeometrySaveTimer) clearTimeout(windowGeometrySaveTimer);
+  windowGeometrySaveTimer = setTimeout(function () {
+    windowGeometrySaveTimer = null;
+    if (uiMode !== "list") return;
+    try {
+      preferences.set("window_size", lib.formatWindowSize(geom.w, geom.h));
+      preferences.set("window_geometry", JSON.stringify({
+        x: Math.round(geom.x), y: Math.round(geom.y),
+        w: Math.round(geom.w), h: Math.round(geom.h),
+        screen: geom.screen || "",
+      }));
+      if (typeof preferences.sync === "function") preferences.sync();
+    } catch (error) {
+      logError("window_geometry save: " + getErrorMessage(error));
+    }
+    log("window geometry saved: " + key);
+  }, WINDOW_SIZE_SAVE_DELAY_MS);
+}
+
+function buildWindowGeometryScript() {
+  // Окно текущего процесса IINA: osascript — дочерний процесс IINA, его PPID = PID IINA.
+  return "/*windowGeometry*/ObjC.import(\"Foundation\");ObjC.import(\"CoreGraphics\");" +
+    "var pid=$.NSProcessInfo.processInfo.processIdentifier;" +
+    "var t=$.NSTask.alloc.init;t.launchPath=\"/bin/ps\";t.arguments=[\"-o\",\"ppid=\",\"-p\",String(pid)];" +
+    "var p=$.NSPipe.pipe;t.standardOutput=p;t.launch;t.waitUntilExit;" +
+    "var ppid=Number($.NSString.alloc.initWithDataEncoding(p.fileHandleForReading.readDataToEndOfFile,$.NSUTF8StringEncoding).js.trim());" +
+    "var raw=$.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly|$.kCGWindowListExcludeDesktopElements,0);" +
+    "var arr=ObjC.castRefToObject(raw);var n=arr.count;var out=[];" +
+    "for(var i=0;i<n;i++){var w=arr.objectAtIndex(i);var op=Number(ObjC.unwrap(w.objectForKey(\"kCGWindowOwnerPID\")));" +
+    "if(op===ppid){var b=ObjC.deepUnwrap(w.objectForKey(\"kCGWindowBounds\"));" +
+    "out.push({x:Number(b.X),y:Number(b.Y),w:Number(b.Width),h:Number(b.Height)});}}" +
+    "JSON.stringify(out);";
+}
+
+async function captureWindowGeometryFromOS() {
+  if (uiMode !== "list") return;
+  let res = null;
+  try {
+    res = await utils.exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", buildWindowGeometryScript()]);
+  } catch (error) {
+    logError("window geometry capture: " + getErrorMessage(error));
+    return;
+  }
+  if (!res || res.status !== 0) return;
+  let wins = null;
+  try { wins = JSON.parse(String(res.stdout || "").trim()); } catch (_) { return; }
+  if (!Array.isArray(wins) || !wins.length) return;
+  let win = null;
+  if (lastKnownFrame) {
+    // Окно TorrServer — по совпадению внешних размеров с известной рамкой этого окна.
+    let bestDiff = Infinity;
+    for (let i = 0; i < wins.length; i++) {
+      const w = wins[i];
+      const diff = Math.abs(Number(w.w) - lastKnownFrame.w) + Math.abs(Number(w.h) - lastKnownFrame.h);
+      if (diff <= 4 && diff < bestDiff) { bestDiff = diff; win = w; }
+    }
+  }
+  if (!win && wins.length === 1) win = wins[0];
+  if (!win || ![win.x, win.y, win.w, win.h].every(function (v) { return isFinite(Number(v)); })) return;
+  const width = Math.round(Number(win.w));
+  const height = Math.round(Number(win.h));
+  if (width < 100 || height < 100) return;
+  let info = cachedScreensInfo;
+  if (!info) info = await getScreensInfo();
+  if (!info || !Array.isArray(info.screens) || !info.screens.length) return;
+  const screens = info.screens;
+  let primary = screens[0];
+  for (let i = 0; i < screens.length; i++) {
+    if (Number(screens[i].x) === 0 && Number(screens[i].y) === 0) { primary = screens[i]; break; }
+  }
+  const primaryHeight = Number(primary.height) || 900;
+  // CGWindowBounds: начало — левый верхний угол основного экрана, Y вниз.
+  const appX = Math.round(Number(win.x));
+  const appY = Math.round(primaryHeight - Number(win.y) - height);
+  const centerX = appX + width / 2;
+  const centerY = appY + height / 2;
+  let screenName = "";
+  for (let i = 0; i < screens.length; i++) {
+    const sc = screens[i];
+    if (centerX >= sc.x && centerX <= sc.x + sc.width && centerY >= sc.y && centerY <= sc.y + sc.height) {
+      screenName = sc.name || "";
+      break;
+    }
+  }
+  if (!screenName) return;
+  saveWindowGeometryDebounced({ x: appX, y: appY, w: width, h: height, screen: screenName });
+}
+
+let geometryPollTimer = null;
+
+function startGeometryPolling() {
+  if (geometryPollTimer) return;
+  try {
+    setTimeout(function () { void captureWindowGeometryFromOS(); }, 300);
+    geometryPollTimer = setInterval(function () { void captureWindowGeometryFromOS(); }, 900);
+    if (geometryPollTimer && typeof geometryPollTimer.unref === "function") geometryPollTimer.unref();
+  } catch (error) {
+    logError("geometry polling: " + getErrorMessage(error));
+  }
+}
+
+function stopGeometryPolling() {
+  if (geometryPollTimer) {
+    clearInterval(geometryPollTimer);
+    geometryPollTimer = null;
+  }
+}
+
 async function applyMainFrame(center) {
   const size = getSavedWindowSize();
-  mainFrame = { width: size.width, height: size.height };
-  lastKnownFrame = { w: size.width, h: size.height };
+  let width = size.width;
+  let height = size.height;
   let x = null;
   let y = null;
   if (center) {
-    const screen = await getScreenVisibleFrame();
-    if (screen) {
-      const pos = lib.centerWindowPosition(size.width, size.height, screen);
-      x = pos.x;
-      y = pos.y;
+    const info = await getScreensInfo();
+    const geom = loadSavedWindowGeometry();
+    const saved = geom && geom.w > 0 && geom.h > 0
+      ? { x: geom.x, y: geom.y, w: geom.w, h: geom.h, screen: geom.screen }
+      : { x: 0, y: 0, w: size.width, h: size.height, screen: "" };
+    let frame = null;
+    if (info && Array.isArray(info.screens) && info.screens.length) {
+      frame = lib.restoreWindowFrame(saved, info.screens, info.active);
+    } else {
+      const screen = await getScreenVisibleFrame();
+      if (screen) {
+        const pos = lib.centerWindowPosition(size.width, size.height, screen);
+        frame = { width: size.width, height: size.height, x: pos.x, y: pos.y, screen: "" };
+      }
+    }
+    if (frame) {
+      width = frame.width;
+      height = frame.height;
+      x = frame.x;
+      y = frame.y;
     }
   }
+  mainFrame = { width: width, height: height };
+  lastKnownFrame = { w: width, h: height };
   try {
     standaloneWindow.setProperty({ title: "TorrServer", resizable: true });
-    standaloneWindow.setFrame(size.width, size.height, x, y);
+    standaloneWindow.setFrame(width, height, x, y);
   } catch (error) {
     logError("applyMainFrame: " + getErrorMessage(error));
   }
   // События resize от программной смены frame не должны сохраняться как пользовательский размер.
   ignoreResizeUntil = Date.now() + 500;
   requestWindowMetrics();
-  return size;
+  return { width: width, height: height };
 }
 
 function updateChromeMetrics(innerWidth, innerHeight) {
@@ -445,16 +683,42 @@ async function buildPlaybackTarget(parsed) {
 
   const playUrl = lib.buildPlayUrl(base, status.hash, chosen.id);
   const title = lib.buildStreamTitle(status.name || status.title, chosen.path);
-  return { playUrl: playUrl, title: title, file: chosen, status: status };
+  // Если «Спрашивать файл при нескольких видео» выключено — остальные медиафайлы идут в плейлист IINA.
+  const playlistPlan = (!boolPref("ask_on_multiple", false) && picked.mediaFiles.length > 1)
+    ? lib.buildPlaylistEntries(base, status.hash, picked.mediaFiles, chosen.id)
+    : null;
+  return { playUrl: playUrl, title: title, file: chosen, status: status, playlistPlan: playlistPlan };
 }
 
-function createPlayerForUrl(playUrl) {
-  if (!globalAPI || typeof globalAPI.createPlayerInstance !== "function") {
-    throw userError("API IINA global.createPlayerInstance недоступно.");
+async function createPlayerForUrl(playUrl, playlistPlan) {
+  if (!playUrl) throw userError("Не задан URL воспроизведения.");
+  const hasPlan = playlistPlan && Array.isArray(playlistPlan.entries) && playlistPlan.entries.length > 1;
+  // План плейлиста передаём новому окну через файл в @data (основной вход заберёт его в on_load).
+  if (hasPlan) {
+    if (typeof file === "undefined" || !file || typeof file.write !== "function") {
+      throw userError("Файловый API IINA недоступен для передачи плейлиста.");
+    }
+    const name = "@data/pending-playlist-" + Date.now() + "-" +
+      Math.floor(Math.random() * 1e6).toString(36) + ".json";
+    file.write(name, JSON.stringify({ url: playUrl, plan: playlistPlan, at: Date.now() }));
   }
-  const playerId = globalAPI.createPlayerInstance({ url: playUrl });
-  log("player instance created: " + playerId + " -> " + playUrl);
-  return playerId;
+  // Открываем обычное окно IINA через URL-схему (utils.open в IINA 1.5.1 не поддерживает
+  // пользовательские схемы; /usr/bin/open передаёт iina:// активному экземпляру IINA).
+  // Не createPlayerInstance: управляемые окна IINA закрывает при перезагрузке плагинов,
+  // что приводило к падению плеера.
+  const schemeUrl = "iina://open?url=" + encodeURIComponent(playUrl) + "&new_window=1";
+  let res = null;
+  try {
+    res = await utils.exec("/usr/bin/open", [schemeUrl]);
+  } catch (error) {
+    throw userError("Не удалось открыть новое окно плеера IINA: " + getErrorMessage(error));
+  }
+  if (!res || res.status !== 0) {
+    const detail = res && res.stderr ? String(res.stderr).trim() : "";
+    throw userError("Не удалось открыть новое окно плеера IINA" + (detail ? ": " + detail : "."));
+  }
+  log("player window opened: " + playUrl + (hasPlan ? " (playlist " + playlistPlan.entries.length + ")" : ""));
+  return true;
 }
 
 async function showErrorDialog(message) {
@@ -496,8 +760,11 @@ function listPayload() {
     loading: listState.loading,
     error: listState.error,
     busyKey: listBusyKey,
+    removingKey: removingKey,
+    playlistBusyKey: playlistBusyKey,
     updatedAt: listState.updatedAt,
     settings: settingsPayload(),
+    uiState: getUiState(),
   };
 }
 
@@ -584,8 +851,11 @@ async function loadServerProgressive(url, gen, serversOrder) {
   // Подписка на события — параллельно, если сервер её поддерживает.
   void ensureEventSubscription(url);
 
-  // 3. Список торрентов: как только получен — сразу показываем (не ждём остальные серверы).
-  const res = await curlRun(lib.buildTorrentsListArgs(url));
+  // 3. Список торрентов (и отметки просмотра /viewed, если сервер поддерживает) — сразу показываем.
+  const [res, viewedRes] = await Promise.all([
+    curlRun(lib.buildTorrentsListArgs(url)),
+    curlRun(lib.buildViewedListArgs(url)),
+  ]);
   if (gen !== listGeneration) return;
   if (!res || res.status !== 0) {
     activeFetchResults[url] = {
@@ -604,6 +874,18 @@ async function loadServerProgressive(url, gen, serversOrder) {
     torrents = lib.parseTorrentsListResponse(res.stdout);
   } catch (error) {
     logError("list parse (" + url + "): " + getErrorMessage(error));
+  }
+  let viewedMap = {};
+  if (viewedRes && viewedRes.status === 0) {
+    try {
+      viewedMap = lib.parseViewedResponse(viewedRes.stdout);
+    } catch (error) {
+      logError("viewed parse (" + url + "): " + getErrorMessage(error));
+    }
+  }
+  for (let ti = 0; ti < torrents.length; ti++) {
+    const th = String(torrents[ti].hash || "").toLowerCase();
+    torrents[ti].viewedFiles = viewedMap[th] || {};
   }
   activeFetchResults[url] = { server: url, pending: false, ok: true, version: version, error: "", torrents: torrents };
   rebuildListStateFromResults(serversOrder);
@@ -811,12 +1093,117 @@ async function openMainWindow() {
     logError("openMainWindow: " + getErrorMessage(error));
     return;
   }
+  startGeometryPolling();
   uiPost("show-list", listPayload());
   void fetchTorrentsList();
 }
 
+async function addSelectedFilesToPlaylist(hash, server, ids, activeKey) {
+  if (!hash || typeof hash !== "string") return;
+  if (playlistBusyKey || removingKey || listBusyKey) return;
+  const servers = getServers();
+  const base = server ? lib.normalizeServerUrl(server) : "";
+  if (!base || servers.indexOf(base) < 0) {
+    if (uiMode === "list") {
+      const payload = listPayload();
+      payload.error = "Сервер не найден в настройках плагина: " + lib.redactUrl(server || "");
+      uiPost("show-list", payload);
+    }
+    return;
+  }
+  const idSet = {};
+  const idList = Array.isArray(ids) ? ids : [];
+  for (let i = 0; i < idList.length; i++) {
+    const n = Number(idList[i]);
+    if (isFinite(n) && n > 0) idSet[String(Math.trunc(n))] = true;
+  }
+  const hasSelection = Object.keys(idSet).length > 0;
+  if (typeof activeKey === "string" && activeKey) {
+    const st = getUiState();
+    st.activeKey = activeKey.slice(0, 300);
+  }
+  playlistBusyKey = base + "|" + hash;
+  if (uiMode === "list") uiPost("show-list", listPayload());
+  try {
+    const status = await getTorrentStatus(base, hash);
+    if (!status.hash) throw userError("Торрент не найден в TorrServer.");
+    const allFiles = (status.fileStats || []).slice().sort(function (a, b) {
+      return Number(a.id) - Number(b.id);
+    });
+    // Без выбранных файлов — все медиафайлы торрента; с выбранными — только отмеченные.
+    // Порядок всегда как в торренте (по id файла).
+    const selected = allFiles.filter(function (f) {
+      const media = lib.isVideoFile(f.path) || lib.isAudioFile(f.path);
+      if (!media) return false;
+      return hasSelection ? !!idSet[String(f.id)] : true;
+    });
+    if (!selected.length) {
+      throw userError(hasSelection ? "Не выбрано ни одного медиафайла." : "В торренте нет медиафайлов.");
+    }
+    const chosen = selected[0];
+    const plan = lib.buildPlaylistEntries(base, status.hash, selected, chosen.id);
+    const playUrl = lib.buildPlayUrl(base, status.hash, chosen.id);
+    playlistBusyKey = "";
+    flushUiState();
+    if (uiMode === "list") {
+      uiMode = null;
+      stopGeometryPolling();
+      try {
+        standaloneWindow.close();
+      } catch (_) {
+        // ignore
+      }
+    }
+    await createPlayerForUrl(playUrl, plan);
+    log("playlist from selection: " + selected.length + " file(s)");
+  } catch (error) {
+    playlistBusyKey = "";
+    if (uiMode === "list") {
+      const payload = listPayload();
+      payload.error = getErrorMessage(error);
+      uiPost("show-list", payload);
+    } else {
+      await showErrorDialog(getErrorMessage(error));
+    }
+  }
+}
+
+async function removeTorrentFromList(hash, server) {
+  if (!hash || typeof hash !== "string") return;
+  if (removingKey || playlistBusyKey) return;
+  const servers = getServers();
+  const base = server ? lib.normalizeServerUrl(server) : "";
+  if (!base || servers.indexOf(base) < 0) {
+    if (uiMode === "list") {
+      const payload = listPayload();
+      payload.error = "Сервер не найден в настройках плагина: " + lib.redactUrl(server || "");
+      uiPost("show-list", payload);
+    }
+    return;
+  }
+  removingKey = base + "|" + hash;
+  if (uiMode === "list") uiPost("show-list", listPayload());
+  try {
+    const res = await curlRun(lib.buildTorrentsArgs(base, { action: "rem", hash: hash }));
+    if (!res || res.status !== 0) throw userError(describeCurlError(base, res));
+    log("torrent removed from " + lib.redactUrl(base) + ": " + hash);
+    removingKey = "";
+    await fetchTorrentsList();
+  } catch (error) {
+    removingKey = "";
+    if (uiMode === "list") {
+      const payload = listPayload();
+      payload.error = getErrorMessage(error);
+      uiPost("show-list", payload);
+    } else {
+      await showErrorDialog(getErrorMessage(error));
+    }
+  }
+}
+
 async function playTorrentFromList(hash, server) {
   if (!hash || typeof hash !== "string") return;
+  if (playlistBusyKey) return;
   const servers = getServers();
   let base = server ? lib.normalizeServerUrl(server) : servers[0];
   if (servers.indexOf(base) < 0) base = servers[0];
@@ -835,6 +1222,9 @@ async function playTorrentFromList(hash, server) {
     }
     const chosen = await resolveChosenFile(picked, status);
     const playUrl = lib.buildPlayUrl(base, status.hash, chosen.id);
+    const playlistPlan = (!boolPref("ask_on_multiple", false) && picked.mediaFiles.length > 1)
+      ? lib.buildPlaylistEntries(base, status.hash, picked.mediaFiles, chosen.id)
+      : null;
     listBusyKey = "";
     if (uiMode === "list") {
       uiMode = null;
@@ -844,7 +1234,7 @@ async function playTorrentFromList(hash, server) {
         // ignore
       }
     }
-    createPlayerForUrl(playUrl);
+    await createPlayerForUrl(playUrl, playlistPlan);
   } catch (error) {
     listBusyKey = "";
     if (uiMode === "list") {
@@ -889,7 +1279,7 @@ async function openTorrentFromDialog() {
     const target = await buildPlaybackTarget(parsed);
     uiProgress("Запуск воспроизведения…", target.title);
     uiCloseProgress();
-    createPlayerForUrl(target.playUrl);
+    await createPlayerForUrl(target.playUrl, target.playlistPlan);
   } catch (error) {
     showMainWithError(getErrorMessage(error));
   } finally {
@@ -909,54 +1299,124 @@ function setupMenu() {
   }
 }
 
+function lifecyclePlayerRegistered(playerID) {
+  const id = String(playerID || "player");
+  activePlayers[id] = true;
+  // Окно плеера уже открыто — стартовое окно TorrServer не показываем.
+  if (reopenTimer) {
+    clearTimeout(reopenTimer);
+    reopenTimer = null;
+  }
+  // Если окно TorrServer было автооткрыто при старте, а IINA запущен для просмотра файла —
+  // уступаем место окну плеера.
+  if (autoOpenedAt && Date.now() - autoOpenedAt < 5000) {
+    autoOpenedAt = 0;
+    if (uiMode === "list") {
+      uiMode = null;
+      try {
+        standaloneWindow.close();
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+}
+
+function lifecyclePlayerWindowClosed(playerID) {
+  const id = String(playerID || "player");
+  delete activePlayers[id];
+  if (appTerminating) return;
+  if (!boolPref("open_on_start", false)) return;
+  if (reopenTimer) clearTimeout(reopenTimer);
+  reopenTimer = setTimeout(function () {
+    reopenTimer = null;
+    if (appTerminating) return;
+    if (!boolPref("open_on_start", false)) return;
+    if (Object.keys(activePlayers).length > 0) return;
+    openMainWindow();
+  }, REOPEN_DELAY_MS);
+}
+
+function lifecycleAppTerminating() {
+  appTerminating = true;
+  if (reopenTimer) {
+    clearTimeout(reopenTimer);
+    reopenTimer = null;
+  }
+}
+
+function handleLifecycleEvent(evt) {
+  if (!evt || typeof evt !== "object") return;
+  const type = String(evt.type || "");
+  const id = String(evt.id || "player");
+  if (type === "player-registered") lifecyclePlayerRegistered(id);
+  else if (type === "player-window-closed") lifecyclePlayerWindowClosed(id);
+  else if (type === "app-terminating") lifecycleAppTerminating();
+}
+
+function pollLifecycleEvents() {
+  if (typeof file === "undefined" || !file || typeof file.list !== "function") return;
+  let items = [];
+  try {
+    items = file.list("@data/") || [];
+  } catch (_) {
+    return;
+  }
+  for (let i = 0; i < items.length; i++) {
+    const name = String((items[i] && items[i].filename) || "");
+    if (name.indexOf("torr-evt-") !== 0 || !/\.json$/.test(name)) continue;
+    const rel = "@data/" + name;
+    let content = null;
+    try {
+      content = file.read(rel);
+    } catch (_) {
+      content = null;
+    }
+    try {
+      if (typeof file.delete === "function") file.delete(rel);
+    } catch (_) {
+      // ignore
+    }
+    if (!content) continue;
+    let evt = null;
+    try {
+      evt = JSON.parse(String(content));
+    } catch (_) {
+      continue;
+    }
+    const at = Number(evt && evt.at);
+    if (isFinite(at) && at > 0 && Date.now() - at > 15000) continue;
+    handleLifecycleEvent(evt);
+  }
+}
+
+function startLifecyclePolling() {
+  if (lifecyclePollTimer) return;
+  try {
+    setTimeout(pollLifecycleEvents, 0);
+    lifecyclePollTimer = setInterval(pollLifecycleEvents, LIFECYCLE_POLL_MS);
+    // В Node (интеграционные тесты) таймер не должен удерживать процесс; в IINA это число.
+    if (lifecyclePollTimer && typeof lifecyclePollTimer.unref === "function") lifecyclePollTimer.unref();
+  } catch (error) {
+    logError("lifecycle polling: " + getErrorMessage(error));
+  }
+}
+
 function setupLifecycle() {
   try {
     globalAPI.onMessage("torrserver:player-registered", function (data, playerID) {
-      const id = String(playerID || "player");
-      activePlayers[id] = true;
-      // Окно плеера уже открыто — стартовое окно TorrServer не показываем.
-      if (reopenTimer) {
-        clearTimeout(reopenTimer);
-        reopenTimer = null;
-      }
-      // Если окно TorrServer было автооткрыто при старте, а IINA запущен для просмотра файла —
-      // уступаем место окну плеера.
-      if (autoOpenedAt && Date.now() - autoOpenedAt < 5000) {
-        autoOpenedAt = 0;
-        if (uiMode === "list") {
-          uiMode = null;
-          try {
-            standaloneWindow.close();
-          } catch (_) {
-            // ignore
-          }
-        }
-      }
+      lifecyclePlayerRegistered(playerID);
     });
     globalAPI.onMessage("torrserver:player-window-closed", function (data, playerID) {
-      const id = String(playerID || "player");
-      delete activePlayers[id];
-      if (appTerminating) return;
-      if (!boolPref("open_on_start", false)) return;
-      if (reopenTimer) clearTimeout(reopenTimer);
-      reopenTimer = setTimeout(function () {
-        reopenTimer = null;
-        if (appTerminating) return;
-        if (!boolPref("open_on_start", false)) return;
-        if (Object.keys(activePlayers).length > 0) return;
-        openMainWindow();
-      }, REOPEN_DELAY_MS);
+      lifecyclePlayerWindowClosed(playerID);
     });
     globalAPI.onMessage("torrserver:app-terminating", function () {
-      appTerminating = true;
-      if (reopenTimer) {
-        clearTimeout(reopenTimer);
-        reopenTimer = null;
-      }
+      lifecycleAppTerminating();
     });
   } catch (error) {
     logError("lifecycle setup: " + getErrorMessage(error));
   }
+  startLifecyclePolling();
 
   // «Загружать при запуске IINA»: окно TorrServer при старте приложения
   // (если IINA запущен не для открытия файла — окна плеера ещё нет).
