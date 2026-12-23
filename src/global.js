@@ -3,7 +3,7 @@
 /**
  * Глобальный вход плагина TorrServer (globalEntry).
  * Загружается при старте IINA и работает даже без открытого окна плеера:
- * пункты меню «Плагины → TorrServer», окно списка торрентов и диалог открытия .torrent.
+ * пункты меню «Плагины → IINA to TorrServer Plugin by AiCoding», окно списка торрентов и диалог открытия .torrent.
  * Воспроизведение запускается через global.createPlayerInstance({ url }).
  * Перехват .torrent, открытого в плеере, выполняет основной вход (index.js).
  */
@@ -12,10 +12,11 @@ const { file, global: globalAPI, menu, preferences, standaloneWindow, utils } = 
 const lib = require("./core.js");
 
 const PLUGIN = "torrserver";
-const ATTEMPT_LABEL = "TorrServer";
+const ATTEMPT_LABEL = "IINA to TorrServer Plugin by AiCoding";
 const STARTUP_OPEN_DELAY_MS = 1000;
 const REOPEN_DELAY_MS = 500;
 const DEFAULT_WINDOW_SIZE = { width: 820, height: 580 };
+const TORRENT_HANDLER_PREF = "torrent_handler_registered";
 const WINDOW_SIZE_SAVE_DELAY_MS = 400;
 
 let uiInitialized = false;
@@ -272,7 +273,7 @@ function uiOpenProgress(stage, detail) {
   const alreadyOpen = uiMode === "list";
   uiMode = "progress";
   try {
-    standaloneWindow.setProperty({ title: "TorrServer — загрузка", resizable: false });
+    standaloneWindow.setProperty({ title: ATTEMPT_LABEL, resizable: false });
     standaloneWindow.setFrame(480, 220, null, null);
     // Если окно уже открыто (режим списка) — переключаем его содержимое на прогресс,
     // повторно open() не вызываем.
@@ -447,7 +448,7 @@ async function captureWindowGeometryFromOS() {
   if (!Array.isArray(wins) || !wins.length) return;
   let win = null;
   if (lastKnownFrame) {
-    // Окно TorrServer — по совпадению внешних размеров с известной рамкой этого окна.
+    // Окно плагина — по совпадению внешних размеров с известной рамкой этого окна.
     let bestDiff = Infinity;
     for (let i = 0; i < wins.length; i++) {
       const w = wins[i];
@@ -538,7 +539,7 @@ async function applyMainFrame(center) {
   mainFrame = { width: width, height: height };
   lastKnownFrame = { w: width, h: height };
   try {
-    standaloneWindow.setProperty({ title: "TorrServer", resizable: true });
+    standaloneWindow.setProperty({ title: ATTEMPT_LABEL, resizable: true });
     standaloneWindow.setFrame(width, height, x, y);
   } catch (error) {
     logError("applyMainFrame: " + getErrorMessage(error));
@@ -1527,7 +1528,7 @@ async function openTorrentFromDialog() {
 function setupMenu() {
   try {
     menu.removeAllItems();
-    menu.addItem(menu.item("Открыть TorrServer…", function () {
+    menu.addItem(menu.item("Открыть IINA to TorrServer Plugin by AiCoding…", function () {
       openMainWindow();
     }));
     log("global menu initialized");
@@ -1639,6 +1640,207 @@ function startLifecyclePolling() {
   }
 }
 
+let torrentHandlerCheckStarted = false;
+const TORRENT_TYPE_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleIdentifier</key><string>com.oleg.iina-torrserver.torrenttype</string>
+  <key>CFBundleName</key><string>TorrServer Torrent Type</string>
+  <key>CFBundleDisplayName</key><string>TorrServer Torrent Type</string>
+  <key>CFBundleExecutable</key><string>TorrentType</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSUIElement</key><true/>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.bittorrent.torrent</string>
+      <key>UTTypeDescription</key><string>BitTorrent metainfo file</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key><array><string>torrent</string></array>
+        <key>public.mime-type</key><string>application/x-bittorrent</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>
+`;
+
+/**
+ * Автоматическая регистрация IINA обработчиком .torrent в системе (при установке/первом запуске плагина).
+ * Создаёт в @data минимальный bundle только с объявлением UTI org.bittorrent.torrent (не обработчик
+ * и не отдельное приложение), регистрирует его в LaunchServices и назначает IINA обработчиком .torrent.
+ */
+async function ensureTorrentFileHandler() {
+  if (torrentHandlerCheckStarted) return;
+  torrentHandlerCheckStarted = true;
+  try {
+    if (preferences.get(TORRENT_HANDLER_PREF)) return;
+  } catch (_) { /* ignore */ }
+  if (typeof file === "undefined" || !file || typeof file.write !== "function" ||
+      typeof utils === "undefined" || !utils || typeof utils.exec !== "function" ||
+      typeof utils.resolvePath !== "function") return;
+  try {
+    const bundleAbs = utils.resolvePath("@data/TorrentType.app");
+    if (!bundleAbs) return;
+    const macosAbs = bundleAbs + "/Contents/MacOS";
+    await utils.exec("/bin/mkdir", ["-p", macosAbs]);
+    file.write("@data/TorrentType.app/Contents/Info.plist", TORRENT_TYPE_PLIST);
+    file.write("@data/TorrentType.app/Contents/MacOS/TorrentType", "#!/bin/sh\nexit 0\n");
+    await utils.exec("/bin/chmod", ["755", macosAbs + "/TorrentType"]);
+    await utils.exec(
+      "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+      ["-f", bundleAbs]
+    );
+    file.write("@tmp/torrserver-handler-probe.torrent", "");
+    const probeAbs = utils.resolvePath("@tmp/torrserver-handler-probe.torrent");
+    if (!probeAbs) return;
+    const script = "/*torrentHandler*/ObjC.import(\"AppKit\");" +
+      "var ws=$.NSWorkspace.sharedWorkspace;" +
+      "var appURL=ws.URLForApplicationWithBundleIdentifier(\"com.colliderli.iina\");" +
+      "if(!appURL||appURL.isNil()){appURL=$.NSURL.fileURLWithPath(\"/Applications/IINA.app\");}" +
+      "var fileURL=$.NSURL.fileURLWithPath(" + JSON.stringify(probeAbs) + ");" +
+      "var appPath=ObjC.unwrap(appURL.path);" +
+      "function curPath(){var c=ws.URLForApplicationToOpenURL(fileURL);if(!c||c.isNil())return \"\";try{return ObjC.unwrap(c.path);}catch(e){return \"\";}}" +
+      "if(curPath()===appPath){JSON.stringify({status:\"already\",app:appPath});}" +
+      "else{var done=false;var errStr=\"\";" +
+      "ws.setDefaultApplicationAtURLToOpenContentTypeOfFileAtURLCompletionHandler(appURL,fileURL,function(err){done=true;if(err){try{errStr=String(err.localizedDescription);}catch(e){}}});" +
+      "var deadline=Date.now()+60000;" +
+      "while(!done&&Date.now()<deadline){if(curPath()===appPath){done=true;break;}$.NSRunLoop.currentRunLoop.runModeBeforeDate($.NSDefaultRunLoopMode,$.NSDate.dateWithTimeIntervalSinceNow(0.1));}" +
+      "JSON.stringify({status:curPath()===appPath?\"set\":(done?\"failed\":\"timeout\"),app:appPath,error:errStr});}";
+    const res = await utils.exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", script]);
+    if (!res || res.status !== 0) {
+      logError("torrent handler: " + String((res && res.stderr) || "osascript error").slice(0, 200));
+      return;
+    }
+    let data = null;
+    try { data = JSON.parse(String(res.stdout || "").trim()); } catch (_) { data = null; }
+    if (!data) { logError("torrent handler: неожиданный ответ"); return; }
+    log("torrent handler: " + data.status + " (" + (data.app || "") + ")");
+    if (data.status === "already" || data.status === "set") {
+      try {
+        preferences.set(TORRENT_HANDLER_PREF, String(data.status));
+        if (typeof preferences.sync === "function") preferences.sync();
+      } catch (error) {
+        logError("torrent handler prefs: " + getErrorMessage(error));
+      }
+    }
+  } catch (error) {
+    logError("torrent handler: " + getErrorMessage(error));
+  }
+}
+
+
+const CLEANUP_WATCHER_VERSION = "1";
+let cleanupSetupStarted = false;
+
+function shellQuote(text) {
+  return "'" + String(text).replace(/'/g, "'\\''") + "'";
+}
+
+function getUninstallPaths() {
+  try {
+    if (typeof file === "undefined" || !file || typeof utils === "undefined" || !utils ||
+        typeof utils.resolvePath !== "function") return null;
+    const dataAbsRaw = utils.resolvePath("@data/");
+    if (!dataAbsRaw) return null;
+    const dataDir = String(dataAbsRaw).replace(/\/+$/, "");
+    const marker = "/.data/com.oleg.iina-torrserver";
+    if (!dataDir.endsWith(marker)) return null;
+    const pluginsDir = dataDir.slice(0, -marker.length);
+    return {
+      dataDir: dataDir,
+      pluginsDir: pluginsDir,
+      pluginDir: pluginsDir + "/com.oleg.iina-torrserver.iinaplugin",
+      prefsFile: pluginsDir + "/.preferences/com.oleg.iina-torrserver.plist",
+      cleanupScript: dataDir + "/cleanup_after_uninstall.sh",
+      helperBin: dataDir + "/clear_torrent_handler",
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function buildCleanupScript(paths) {
+  return "#!/bin/sh\n" +
+    "# Удаляет системные настройки .torrent после удаления плагина из IINA.\n" +
+    "PLUGIN_DIR=" + shellQuote(paths.pluginDir) + "\n" +
+    "DATA_DIR=" + shellQuote(paths.dataDir) + "\n" +
+    "PREFS_FILE=" + shellQuote(paths.prefsFile) + "\n" +
+    "LSREG=\"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister\"\n" +
+    "if [ -d \"$PLUGIN_DIR\" ]; then exit 0; fi\n" +
+    "if [ -x \"$DATA_DIR/clear_torrent_handler\" ]; then\n" +
+    "  \"$DATA_DIR/clear_torrent_handler\" >/dev/null 2>&1 || true\n" +
+    "fi\n" +
+    "if [ -d \"$DATA_DIR/TorrentType.app\" ]; then\n" +
+    "  \"$LSREG\" -u \"$DATA_DIR/TorrentType.app\" >/dev/null 2>&1 || true\n" +
+    "fi\n" +
+    "rm -rf \"$DATA_DIR\"\n" +
+    "rm -f \"$PREFS_FILE\"\n" +
+    "/usr/bin/defaults delete com.colliderli.iina \"PluginEnabled.com.oleg.iina-torrserver\" >/dev/null 2>&1 || true\n" +
+    "exit 0\n";
+}
+
+function buildWatcherScript(paths) {
+  return "#!/bin/sh\n" +
+    "# Транзиентный наблюдатель на время работы IINA: при удалении плагина из интерфейса IINA\n" +
+    "# (каталог плагина удаляется без вызова JS) очищает настройки .torrent и завершается.\n" +
+    "IINA_PID=\"$1\"\n" +
+    "PLUGIN_DIR=" + shellQuote(paths.pluginDir) + "\n" +
+    "CLEANUP=" + shellQuote(paths.cleanupScript) + "\n" +
+    "while /bin/kill -0 \"$IINA_PID\" 2>/dev/null; do\n" +
+    "  if [ ! -d \"$PLUGIN_DIR\" ]; then\n" +
+    "    /bin/sleep 3\n" +
+    "    if [ ! -d \"$PLUGIN_DIR\" ]; then\n" +
+    "      /bin/sh \"$CLEANUP\" >/dev/null 2>&1\n" +
+    "      exit 0\n" +
+    "    fi\n" +
+    "  fi\n" +
+    "  /bin/sleep 2\n" +
+    "done\n" +
+    "exit 0\n";
+}
+
+/**
+ * Подготовка очистки при удалении плагина штатными средствами IINA.
+ * IINA удаляет только каталог плагина и не вызывает JS-код, поэтому на время работы IINA
+ * запускается транзиентный наблюдатель (завершается вместе с IINA): если каталог плагина
+ * исчез — очищает настройки .torrent (обработчик по умолчанию, helper UTI, prefs/data плагина).
+ * При обычном запуске/обновлении плагина наблюдатель ничего не меняет.
+ */
+async function ensureUninstallCleanup() {
+  if (cleanupSetupStarted) return;
+  cleanupSetupStarted = true;
+  if (typeof file === "undefined" || !file || typeof file.write !== "function" ||
+      typeof utils === "undefined" || !utils || typeof utils.exec !== "function" ||
+      typeof utils.resolvePath !== "function") return;
+  const paths = getUninstallPaths();
+  if (!paths) return;
+  try {
+    try {
+      if (file.exists(paths.pluginDir + "/src/bin/clear_torrent_handler")) {
+        await utils.exec("/bin/cp", [paths.pluginDir + "/src/bin/clear_torrent_handler", paths.helperBin]);
+        await utils.exec("/bin/chmod", ["755", paths.helperBin]);
+      }
+    } catch (error) {
+      logError("cleanup helper copy: " + getErrorMessage(error));
+    }
+    file.write("@data/cleanup_after_uninstall.sh", buildCleanupScript(paths));
+    file.write("@data/cleanup_watcher.sh", buildWatcherScript(paths));
+    const launch = "IINA_PID=$PPID; /usr/bin/nohup /bin/sh \"$1\" \"$IINA_PID\" </dev/null >/dev/null 2>&1 &";
+    await utils.exec("/bin/sh", ["-c", launch, "sh", paths.dataDir + "/cleanup_watcher.sh"]);
+    log("uninstall cleanup watcher started");
+  } catch (error) {
+    logError("cleanup watcher: " + getErrorMessage(error));
+  }
+}
+
+
 function setupLifecycle() {
   try {
     globalAPI.onMessage("torrserver:player-registered", function (data, playerID) {
@@ -1668,4 +1870,6 @@ function setupLifecycle() {
 setupLifecycle();
 setupMenu();
 startViewedRefresh();
+ensureTorrentFileHandler();
+ensureUninstallCleanup();
 log("global entry loaded");

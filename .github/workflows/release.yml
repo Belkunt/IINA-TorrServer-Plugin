@@ -34,7 +34,7 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
           else
             gh release create "$GITHUB_REF_NAME" "$ASSET" \
-              --title "TorrServer для IINA ${GITHUB_REF_NAME}" \
+              --title "IINA to TorrServer Plugin by AiCoding ${GITHUB_REF_NAME}" \
               --notes-file CHANGELOG.md \
               --latest
           fi

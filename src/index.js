@@ -5,13 +5,14 @@
  * - Перехватывает загрузку локального .torrent в IINA через mpv on_load,
  *   загружает торрент в TorrServer и подменяет источник на <server>/play/{hash}/{id}.
  * - Показывает окно прогресса (проверка сервера, загрузка, буферизация).
- * Меню «Плагины → TorrServer» и окно списка торрентов реализованы в global-входе (global.js).
+ * Меню «Плагины → IINA to TorrServer Plugin by AiCoding» и окно списка торрентов реализованы в global-входе (global.js).
  */
 
 const { core, event, file, global: iinaGlobal, mpv, playlist, preferences, standaloneWindow, utils } = iina;
 const lib = require("./core.js");
 
 const PLUGIN = "torrserver";
+const PLUGIN_DISPLAY_NAME = "IINA to TorrServer Plugin by AiCoding";
 const ATTEMPT_WINDOW_MS = 30000;
 const STREAM_LOAD_TIMEOUT_MS = 25000;
 
@@ -74,6 +75,20 @@ function getErrorMessage(error) {
   return String(error);
 }
 
+/**
+ * Передача управления main-потоку (setTimeout в IINA выполняется на main run loop).
+ * mpv-хуки on_load/on_load_fail вызываются из фонового потока MPVController.readEvents с
+ * удерживаемым JSC lock; синхронные вызовы UI API (standaloneWindow.loadFile/setFrame/close)
+ * делают DispatchQueue.main.sync и при одновременном событии свойства в main-потоке
+ * (ожидающем тот же JSC lock) возникает взаимоблокировка. После await setTimeout продолжение
+ * выполняется уже в main-потоке.
+ */
+function yieldToMain() {
+  return new Promise(function (resolve) {
+    setTimeout(resolve, 0);
+  });
+}
+
 function boolPref(key, fallback) {
   let value;
   try {
@@ -120,7 +135,7 @@ function ensureUi() {
   if (uiInitialized) return true;
   try {
     standaloneWindow.loadFile("src/ui.html");
-    standaloneWindow.setProperty({ title: "TorrServer", resizable: true });
+    standaloneWindow.setProperty({ title: PLUGIN_DISPLAY_NAME, resizable: true });
     standaloneWindow.onMessage("ui-ready", function () {
       if (lastUiMessage) {
         try {
@@ -152,7 +167,7 @@ function uiOpenProgress(stage, detail) {
   if (!ensureUi()) return;
   uiMode = "progress";
   try {
-    standaloneWindow.setProperty({ title: "TorrServer — загрузка", resizable: false });
+    standaloneWindow.setProperty({ title: PLUGIN_DISPLAY_NAME, resizable: false });
     standaloneWindow.setFrame(480, 220, null, null);
     standaloneWindow.open();
   } catch (error) {
@@ -775,6 +790,9 @@ function currentSource() {
 function setupHooks() {
   mpv.addHook("on_load", 50, async function (next) {
     try {
+      // Сначала переходим в main-поток: нельзя вызывать UI API (standaloneWindow) из
+      // фонового потока mpv-хука, удерживая JSC lock (deadlock с main-потоком).
+      await yieldToMain();
       const source = currentSource();
       clearEndSessionTimer();
       if (lib.parseTorrentSource(source)) {
@@ -822,6 +840,7 @@ function setupHooks() {
 
   mpv.addHook("on_load_fail", 50, async function (next) {
     try {
+      await yieldToMain();
       const source = currentSource();
       if (lib.parseTorrentSource(source)) {
         await tryHandle(source, "loadfile");

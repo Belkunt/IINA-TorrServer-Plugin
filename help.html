@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="UTF-8" />
-  <title>TorrServer — справка</title>
+  <title>IINA to TorrServer Plugin by AiCoding</title>
   <style>
     body {
       padding: 16px;
@@ -41,15 +41,15 @@
 
   <h3>Способы запуска</h3>
   <ul>
-    <li>Двойной клик по файлу <code>.torrent</code> в Finder (обработчик TorrServer.app) — файл передаётся в IINA,
+    <li>Двойной клик по файлу <code>.torrent</code> в Finder — открывается IINA (плагин автоматически регистрирует IINA обработчиком <code>.torrent</code> при установке/запуске),
       плагин загружает его в TorrServer и подменяет поток.</li>
     <li>Перетаскивание <code>.torrent</code> в окно IINA или «Открыть с помощью → IINA».</li>
-    <li>Меню IINA: <b>Плагины → TorrServer → Открыть TorrServer…</b> — единое окно плагина, кнопка
+    <li>Меню IINA: <b>Плагины → IINA to TorrServer Plugin by AiCoding → Открыть IINA to TorrServer Plugin by AiCoding…</b> — единое окно плагина, кнопка
       «Открыть .torrent…».</li>
   </ul>
 
-  <h3>Окно TorrServer</h3>
-  <p>В меню «Плагины → TorrServer» один пункт — <b>Открыть TorrServer…</b>. Он открывает единое окно
+  <h3>Окно IINA to TorrServer Plugin by AiCoding</h3>
+  <p>В меню «Плагины → TorrServer» один пункт — <b>Открыть IINA to TorrServer Plugin by AiCoding…</b>. Он открывает единое окно
     (доступно сразу при старте IINA, даже без открытого окна плеера):</p>
   <ul>
     <li>плашки серверов: адрес и версия TorrServer (или «недоступен») для каждого сервера списка;</li>
@@ -59,7 +59,7 @@
     <li><b>Настройки</b> — список серверов TorrServer (по одному адресу в строке; первый — основной,
       на него загружаются новые .torrent), «Сохранять торренты в базе TorrServer», «Спрашивать файл при
       нескольких видео», «Загружать при запуске IINA» (те же параметры, что в «Настройки IINA → Плагины →
-      TorrServer»);</li>
+      IINA to TorrServer Plugin by AiCoding»);</li>
     <li>список торрентов — общий микс со всех доступных серверов: плашка сервера, название, статус,
       размер, пиры, «градусник» просмотра (отметка на каждый файл: бледная — не просмотрен, яркая — просмотрен), короткий hash; кнопка <b>Смотреть (N)</b> (или двойной клик) открывает поток с того
       сервера, к которому относится строка. При открытии окна серверы проверяются параллельно

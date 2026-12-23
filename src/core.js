@@ -606,7 +606,7 @@ function buildChooseScript(promptText, items) {
   }).join(", ") + "}";
   return [
     "set theItems to " + list,
-    'set theChoice to choose from list theItems with title "TorrServer" with prompt "' +
+    'set theChoice to choose from list theItems with title "IINA to TorrServer Plugin by AiCoding" with prompt "' +
       escapeAppleScriptString(promptText) + '" default items {item 1 of theItems}',
     'if theChoice is false then return "__TORRSERVER_CANCEL__"',
     "return item 1 of theChoice",
