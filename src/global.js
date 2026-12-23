@@ -51,6 +51,12 @@ let uiStateSaveTimer = null;
 // который в IINA 1.5.1 падает при перезагрузке плагинов).
 const LIFECYCLE_POLL_MS = 250;
 let lifecyclePollTimer = null;
+// Синхронизация отметок просмотра (получение из TorrServer, пока окно списка открыто).
+const VIEWED_REFRESH_MS = 3000;
+let viewedRefreshTimer = null;
+let viewedRefreshInFlight = false;
+let lastPlaybackStateRaw = "";
+let lastLocalStatusRaw = "";
 // Прогрессивная загрузка списка и подписка на события TorrServer.
 let listGeneration = 0;
 let activeFetchResults = {};
@@ -199,6 +205,9 @@ function ensureUi() {
     standaloneWindow.onMessage("ui-state", function (payload) {
       setUiStateFromUi(payload);
     });
+    standaloneWindow.onMessage("ui-visible", function () {
+      void refreshViewedMarks();
+    });
     standaloneWindow.onMessage("ui-close", function () {
       flushUiState();
       stopGeometryPolling();
@@ -222,12 +231,22 @@ function ensureUi() {
     standaloneWindow.onMessage("ui-remove", function (payload) {
       void removeTorrentFromList(payload && payload.hash, payload && payload.server);
     });
+    standaloneWindow.onMessage("ui-local-status", function (payload) {
+      setLocalStatus(
+        payload && payload.hash,
+        payload && payload.server,
+        payload && payload.fileId,
+        payload && payload.status
+      );
+    });
     standaloneWindow.onMessage("ui-add-playlist", function (payload) {
       void addSelectedFilesToPlaylist(
         payload && payload.hash,
         payload && payload.server,
         payload && payload.ids,
-        payload && payload.activeKey
+        payload && payload.activeKey,
+        payload && payload.startFileId,
+        payload && payload.startPosition
       );
     });
     uiInitialized = true;
@@ -690,23 +709,32 @@ async function buildPlaybackTarget(parsed) {
   return { playUrl: playUrl, title: title, file: chosen, status: status, playlistPlan: playlistPlan };
 }
 
-async function createPlayerForUrl(playUrl, playlistPlan) {
+async function createPlayerForUrl(playUrl, playlistPlan, startPosition) {
   if (!playUrl) throw userError("Не задан URL воспроизведения.");
   const hasPlan = playlistPlan && Array.isArray(playlistPlan.entries) && playlistPlan.entries.length > 1;
-  // План плейлиста передаём новому окну через файл в @data (основной вход заберёт его в on_load).
-  if (hasPlan) {
+  const sp = Number(startPosition);
+  const startPos = isFinite(sp) && sp > 0 ? Math.round(sp * 10) / 10 : 0;
+  // План плейлиста / позиция продолжения передаются новому окну через файл в @data (основной вход
+  // забирает его в on_load: план плейлиста и file-local-options/start).
+  if (hasPlan || startPos > 0) {
     if (typeof file === "undefined" || !file || typeof file.write !== "function") {
       throw userError("Файловый API IINA недоступен для передачи плейлиста.");
     }
     const name = "@data/pending-playlist-" + Date.now() + "-" +
       Math.floor(Math.random() * 1e6).toString(36) + ".json";
-    file.write(name, JSON.stringify({ url: playUrl, plan: playlistPlan, at: Date.now() }));
+    file.write(name, JSON.stringify({
+      url: playUrl,
+      plan: hasPlan ? playlistPlan : null,
+      startPosition: startPos,
+      at: Date.now(),
+    }));
   }
   // Открываем обычное окно IINA через URL-схему (utils.open в IINA 1.5.1 не поддерживает
   // пользовательские схемы; /usr/bin/open передаёт iina:// активному экземпляру IINA).
   // Не createPlayerInstance: управляемые окна IINA закрывает при перезагрузке плагинов,
   // что приводило к падению плеера.
-  const schemeUrl = "iina://open?url=" + encodeURIComponent(playUrl) + "&new_window=1";
+  let schemeUrl = "iina://open?url=" + encodeURIComponent(playUrl) + "&new_window=1";
+  if (startPos > 0) schemeUrl += "&mpv_start=" + encodeURIComponent(String(startPos));
   let res = null;
   try {
     res = await utils.exec("/usr/bin/open", [schemeUrl]);
@@ -717,7 +745,8 @@ async function createPlayerForUrl(playUrl, playlistPlan) {
     const detail = res && res.stderr ? String(res.stderr).trim() : "";
     throw userError("Не удалось открыть новое окно плеера IINA" + (detail ? ": " + detail : "."));
   }
-  log("player window opened: " + playUrl + (hasPlan ? " (playlist " + playlistPlan.entries.length + ")" : ""));
+  log("player window opened: " + playUrl + (hasPlan ? " (playlist " + playlistPlan.entries.length + ")" : "") +
+    (startPos > 0 ? " start=" + startPos : ""));
   return true;
 }
 
@@ -753,10 +782,88 @@ function settingsPayload() {
   };
 }
 
+function getPlaybackStateRaw() {
+  try {
+    const raw = preferences.get("playback_state");
+    return typeof raw === "string" ? raw : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function getPlaybackStates() {
+  const raw = getPlaybackStateRaw();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function getLocalStatusRaw() {
+  try {
+    const raw = preferences.get("local_view_status");
+    return typeof raw === "string" ? raw : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function getLocalStatuses() {
+  const raw = getLocalStatusRaw();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function decorateTorrents(torrents) {
+  const states = getPlaybackStates();
+  const localStates = getLocalStatuses();
+  const list = Array.isArray(torrents) ? torrents : [];
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i] || {};
+    const key = (t.server || "") + "|" + (t.hash || "");
+    const st = states[key] || null;
+    const files = Array.isArray(t.files) ? t.files : [];
+    const rawLocal = localStates[key] && typeof localStates[key] === "object" ? localStates[key] : {};
+    const localStatuses = {};
+    let currentFileId = null;
+    for (let j = 0; j < files.length; j++) {
+      const f = files[j] || {};
+      if (f.id === undefined || f.id === null) continue;
+      const lst = lib.normalizeLocalStatus(rawLocal[String(f.id)]);
+      localStatuses[String(f.id)] = lst;
+      if (lst === "current" && currentFileId === null) currentFileId = f.id;
+    }
+    const localViewed = lib.localViewedIds(localStatuses);
+    const copy = Object.assign({}, t, {
+      resume: lib.computeResumeFile(files, localViewed, st, currentFileId),
+      localStatuses: localStatuses,
+    });
+    if (st) {
+      copy.playbackState = {
+        fileId: st.fileId,
+        position: Number(st.position) || 0,
+      };
+    }
+    out.push(copy);
+  }
+  return out;
+}
+
 function listPayload() {
+  lastPlaybackStateRaw = getPlaybackStateRaw();
+  lastLocalStatusRaw = getLocalStatusRaw();
   return {
     servers: listState.servers || [],
-    torrents: listState.torrents || [],
+    torrents: decorateTorrents(listState.torrents || []),
     loading: listState.loading,
     error: listState.error,
     busyKey: listBusyKey,
@@ -889,6 +996,82 @@ async function loadServerProgressive(url, gen, serversOrder) {
   }
   activeFetchResults[url] = { server: url, pending: false, ok: true, version: version, error: "", torrents: torrents };
   rebuildListStateFromResults(serversOrder);
+}
+
+function viewedMapsEqual(a, b) {
+  const ka = Object.keys(a || {}).sort();
+  const kb = Object.keys(b || {}).sort();
+  if (ka.length !== kb.length) return false;
+  for (let i = 0; i < ka.length; i++) {
+    if (ka[i] !== kb[i]) return false;
+    if (!!(a || {})[ka[i]] !== !!(b || {})[kb[i]]) return false;
+  }
+  return true;
+}
+
+/** Получить актуальные отметки просмотра /viewed со всех серверов и обновить список. */
+async function refreshViewedMarks() {
+  if (uiMode !== "list" || viewedRefreshInFlight) return;
+  const servers = getServers();
+  if (!servers.length) return;
+  const gen = listGeneration;
+  viewedRefreshInFlight = true;
+  try {
+    const contents = await Promise.all(servers.map(async function (url) {
+      const entry = activeFetchResults[url];
+      if (!entry || entry.pending || !entry.ok) return null;
+      const res = await curlRun(lib.buildViewedListArgs(url));
+      if (!res || res.status !== 0) return null;
+      return { url: url, map: lib.parseViewedResponse(res.stdout) };
+    }));
+    if (gen !== listGeneration || uiMode !== "list") return;
+    let changed = false;
+    for (let i = 0; i < contents.length; i++) {
+      const c = contents[i];
+      if (!c) continue;
+      const entry = activeFetchResults[c.url];
+      if (!entry || entry.pending || !entry.ok || !Array.isArray(entry.torrents)) continue;
+      for (let j = 0; j < entry.torrents.length; j++) {
+        const t = entry.torrents[j];
+        if (!t || !t.hash) continue;
+        const nv = c.map[String(t.hash).toLowerCase()] || {};
+        if (!viewedMapsEqual(t.viewedFiles, nv)) {
+          t.viewedFiles = nv;
+          changed = true;
+        }
+      }
+    }
+    const pbRaw = getPlaybackStateRaw();
+    if (pbRaw !== lastPlaybackStateRaw) {
+      lastPlaybackStateRaw = pbRaw;
+      changed = true;
+    }
+    const lvRaw = getLocalStatusRaw();
+    if (lvRaw !== lastLocalStatusRaw) {
+      lastLocalStatusRaw = lvRaw;
+      changed = true;
+    }
+    if (changed) {
+      log("viewed marks / playback state updated");
+      rebuildListStateFromResults(getServers());
+    }
+  } catch (error) {
+    logError("viewed refresh: " + getErrorMessage(error));
+  } finally {
+    viewedRefreshInFlight = false;
+  }
+}
+
+function startViewedRefresh() {
+  if (viewedRefreshTimer) return;
+  try {
+    viewedRefreshTimer = setInterval(function () {
+      if (uiMode === "list") void refreshViewedMarks();
+    }, VIEWED_REFRESH_MS);
+    if (viewedRefreshTimer && typeof viewedRefreshTimer.unref === "function") viewedRefreshTimer.unref();
+  } catch (error) {
+    logError("viewed refresh timer: " + getErrorMessage(error));
+  }
 }
 
 async function fetchTorrentsList() {
@@ -1098,7 +1281,7 @@ async function openMainWindow() {
   void fetchTorrentsList();
 }
 
-async function addSelectedFilesToPlaylist(hash, server, ids, activeKey) {
+async function addSelectedFilesToPlaylist(hash, server, ids, activeKey, startFileId, startPosition) {
   if (!hash || typeof hash !== "string") return;
   if (playlistBusyKey || removingKey || listBusyKey) return;
   const servers = getServers();
@@ -1140,7 +1323,21 @@ async function addSelectedFilesToPlaylist(hash, server, ids, activeKey) {
     if (!selected.length) {
       throw userError(hasSelection ? "Не выбрано ни одного медиафайла." : "В торренте нет медиафайлов.");
     }
-    const chosen = selected[0];
+    let chosen = selected[0];
+    let startPos = 0;
+    if (!hasSelection && startFileId !== undefined && startFileId !== null) {
+      const sid = Number(startFileId);
+      if (isFinite(sid)) {
+        for (let i = 0; i < selected.length; i++) {
+          if (Number(selected[i].id) === Math.trunc(sid)) {
+            chosen = selected[i];
+            const sp = Number(startPosition);
+            if (isFinite(sp) && sp > 0) startPos = sp;
+            break;
+          }
+        }
+      }
+    }
     const plan = lib.buildPlaylistEntries(base, status.hash, selected, chosen.id);
     const playUrl = lib.buildPlayUrl(base, status.hash, chosen.id);
     playlistBusyKey = "";
@@ -1154,7 +1351,7 @@ async function addSelectedFilesToPlaylist(hash, server, ids, activeKey) {
         // ignore
       }
     }
-    await createPlayerForUrl(playUrl, plan);
+    await createPlayerForUrl(playUrl, plan, startPos);
     log("playlist from selection: " + selected.length + " file(s)");
   } catch (error) {
     playlistBusyKey = "";
@@ -1164,6 +1361,46 @@ async function addSelectedFilesToPlaylist(hash, server, ids, activeKey) {
       uiPost("show-list", payload);
     } else {
       await showErrorDialog(getErrorMessage(error));
+    }
+  }
+}
+
+function setLocalStatus(hash, server, fileId, status) {
+  if (!hash || typeof hash !== "string") return;
+  const fid = Number(fileId);
+  if (!isFinite(fid) || fid <= 0) return;
+  const stRaw = String(status || "").toLowerCase();
+  if (stRaw !== "viewed" && stRaw !== "unviewed" && stRaw !== "current") return;
+  const idx = Math.trunc(fid);
+  const servers = getServers();
+  const base = server ? lib.normalizeServerUrl(server) : "";
+  if (!base || servers.indexOf(base) < 0) {
+    if (uiMode === "list") {
+      const payload = listPayload();
+      payload.error = "Сервер не найден в настройках плагина: " + lib.redactUrl(server || "");
+      uiPost("show-list", payload);
+    }
+    return;
+  }
+  try {
+    const map = getLocalStatuses();
+    lib.setLocalStatusEntry(map, base + "|" + hash, idx, stRaw);
+    const keys = Object.keys(map);
+    if (keys.length > 300) {
+      for (let i = 0; i < keys.length - 300; i++) delete map[keys[i]];
+    }
+    preferences.set("local_view_status", JSON.stringify(map));
+    if (typeof preferences.sync === "function") preferences.sync();
+    lastLocalStatusRaw = getLocalStatusRaw();
+    log("local status set: " + hash + "/" + idx + " = " + stRaw);
+    if (uiMode === "list") rebuildListStateFromResults(getServers());
+  } catch (error) {
+    if (uiMode === "list") {
+      const payload = listPayload();
+      payload.error = getErrorMessage(error);
+      uiPost("show-list", payload);
+    } else {
+      void showErrorDialog(getErrorMessage(error));
     }
   }
 }
@@ -1430,4 +1667,5 @@ function setupLifecycle() {
 
 setupLifecycle();
 setupMenu();
+startViewedRefresh();
 log("global entry loaded");

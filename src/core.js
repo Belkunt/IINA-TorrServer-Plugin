@@ -642,8 +642,9 @@ function parseStreamSource(url) {
 }
 
 function buildViewedListArgs(serverUrl, hash) {
-  const payload = { action: "list" };
-  if (hash) payload.hash = String(hash);
+  // Поле hash передаём всегда (пустая строка для списка всех): TorrServer MatriX.141
+  // отвечает 500 на action=list без ключа hash.
+  const payload = { action: "list", hash: hash ? String(hash) : "" };
   return [
     "-sS", "-m", "8",
     "-X", "POST",
@@ -653,23 +654,118 @@ function buildViewedListArgs(serverUrl, hash) {
   ];
 }
 
-function buildViewedSetArgs(serverUrl, hash, fileId, timecode) {
-  const payload = {
-    action: "set",
-    hash: String(hash || ""),
-    file_index: Number(fileId) || 0,
-    timecode: Number(timecode) || 0,
-  };
-  return [
-    "-sS", "-m", "8",
-    "-X", "POST",
-    "-H", "Content-Type: application/json",
-    "--data-binary", JSON.stringify(payload),
-    normalizeServerUrl(serverUrl) + "/viewed",
-  ];
+
+
+/** Просмотр засчитан: позиция достигла 90% длительности (и >0). */
+function isWatchedPosition(position, duration) {
+  const p = Number(position);
+  const d = Number(duration);
+  if (!isFinite(p) || !isFinite(d) || d <= 0 || p < 0) return false;
+  return p >= d * 0.9;
 }
 
 /** Ответ /viewed action=list → { hash: { "<file_index>": true } } */
+/**
+ * Файл, с которого продолжить просмотр торрента:
+ * 1) файл последней остановки (playbackState), если он ещё не просмотрен;
+ * 2) иначе следующий непросмотренный медиафайл после него;
+ * 3) иначе первый непросмотренный медиафайл, если что-то уже просмотрено;
+ * 4) null — если смотреть «с начала» (ничего не просмотрено) или все медиафайлы просмотрены.
+ * fileNumber — 1-based номер среди медиафайлов (порядок плейлиста/торрента).
+ */
+function computeResumeFile(files, viewedFiles, playbackState, currentFileId) {
+  const list = Array.isArray(files) ? files : [];
+  const media = [];
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f || f.id === undefined || f.id === null || !f.media) continue;
+    media.push({ f: f, number: media.length + 1 });
+  }
+  if (!media.length) return null;
+  const isViewed = function (f) {
+    return !!(viewedFiles && viewedFiles[String(f.id)]);
+  };
+  const anyViewed = media.some(function (x) { return isViewed(x.f); });
+  const stopId = playbackState && playbackState.fileId !== undefined && playbackState.fileId !== null
+    ? Number(playbackState.fileId) : NaN;
+  const stopPos = playbackState && isFinite(Number(playbackState.position)) && Number(playbackState.position) > 0
+    ? Number(playbackState.position) : 0;
+  // 1) Локальный статус "текущий" (файл в процессе просмотра) — продолжаем с него и с места остановки.
+  if (currentFileId !== undefined && currentFileId !== null) {
+    const cid = Number(currentFileId);
+    if (isFinite(cid)) {
+      for (let i = 0; i < media.length; i++) {
+        if (Number(media[i].f.id) === cid) {
+          return {
+            fileId: media[i].f.id,
+            fileNumber: media[i].number,
+            source: "current",
+            position: stopId === cid ? stopPos : 0,
+          };
+        }
+      }
+    }
+  }
+  let stopIdx = -1;
+  if (isFinite(stopId)) {
+    for (let i = 0; i < media.length; i++) {
+      if (Number(media[i].f.id) === stopId) { stopIdx = i; break; }
+    }
+  }
+  if (stopIdx >= 0 && !isViewed(media[stopIdx].f)) {
+    return { fileId: media[stopIdx].f.id, fileNumber: media[stopIdx].number, source: "stop", position: stopPos };
+  }
+  if (stopIdx >= 0) {
+    for (let i = stopIdx + 1; i < media.length; i++) {
+      if (!isViewed(media[i].f)) {
+        return { fileId: media[i].f.id, fileNumber: media[i].number, source: "next", position: 0 };
+      }
+    }
+  }
+  if (!anyViewed) return null;
+  for (let i = 0; i < media.length; i++) {
+    if (!isViewed(media[i].f)) {
+      return { fileId: media[i].f.id, fileNumber: media[i].number, source: "next", position: 0 };
+    }
+  }
+  return null;
+}
+
+function normalizeLocalStatus(status) {
+  const s = String(status == null ? "" : status).toLowerCase();
+  if (s === "viewed" || s === "current" || s === "unviewed") return s;
+  return "unviewed";
+}
+
+/** Карта локальных статусов файлов {fid: status} → {fid: true} только для viewed. */
+function localViewedIds(localStatuses) {
+  const out = {};
+  if (!localStatuses || typeof localStatuses !== "object") return out;
+  const keys = Object.keys(localStatuses);
+  for (let i = 0; i < keys.length; i++) {
+    if (normalizeLocalStatus(localStatuses[keys[i]]) === "viewed") out[String(keys[i])] = true;
+  }
+  return out;
+}
+
+/** Записать локальный статус файла в карту (для current сбрасывает прежний current этого торрента). */
+function setLocalStatusEntry(map, key, fileId, status) {
+  const out = map && typeof map === "object" && !Array.isArray(map) ? map : {};
+  const fid = String(fileId);
+  const st = normalizeLocalStatus(status);
+  if (!out[key] || typeof out[key] !== "object" || Array.isArray(out[key])) out[key] = {};
+  if (st === "current") {
+    const ids = Object.keys(out[key]);
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] !== fid && normalizeLocalStatus(out[key][ids[i]]) === "current") {
+        out[key][ids[i]] = "unviewed";
+      }
+    }
+  }
+  out[key][fid] = st;
+  return out;
+}
+
 function parseViewedResponse(text) {
   const raw = String(text == null ? "" : text).trim();
   const map = {};
@@ -864,8 +960,12 @@ module.exports = {
   buildSseArgs: buildSseArgs,
   parseStreamSource: parseStreamSource,
   buildViewedListArgs: buildViewedListArgs,
-  buildViewedSetArgs: buildViewedSetArgs,
+  isWatchedPosition: isWatchedPosition,
   parseViewedResponse: parseViewedResponse,
+  normalizeLocalStatus: normalizeLocalStatus,
+  setLocalStatusEntry: setLocalStatusEntry,
+  localViewedIds: localViewedIds,
+  computeResumeFile: computeResumeFile,
   sanitizeUiState: sanitizeUiState,
   parseWindowGeometry: parseWindowGeometry,
   normalizeScreens: normalizeScreens,

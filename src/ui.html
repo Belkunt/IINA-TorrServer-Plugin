@@ -456,16 +456,70 @@
       box-shadow: 0 0 0 1px var(--accent);
     }
 
-    .file-viewed {
+    .local-status-btn {
       flex: none;
-      color: #2e9e5b;
+      border: none;
+      background: transparent;
+      color: var(--muted);
       font-size: 12px;
-      font-weight: 600;
+      font-weight: 700;
+      padding: 1px 4px;
+      min-width: 20px;
       margin-right: 2px;
+      border-radius: 4px;
+      cursor: pointer;
+      opacity: 0.45;
     }
 
-    .file-row.viewed .file-path {
+    .local-status-btn.viewed {
+      color: #2e9e5b;
+      opacity: 1;
+    }
+
+    .local-status-btn.current {
+      color: var(--accent);
+      opacity: 1;
+    }
+
+    .local-status-btn:hover:not(:disabled) {
+      opacity: 1;
+      background: rgba(10, 122, 255, 0.12);
+    }
+
+    .local-status-btn:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .file-server-mark {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      margin-right: 4px;
+      border: 1px solid var(--muted);
+      border-radius: 50%;
+      font-size: 9px;
+      font-weight: 700;
       color: var(--muted);
+      opacity: 0.4;
+      user-select: none;
+    }
+
+    .file-server-mark.viewed {
+      color: #2e9e5b;
+      border-color: #2e9e5b;
+      opacity: 1;
+    }
+
+    .file-row.local-viewed .file-path {
+      color: var(--muted);
+    }
+
+    .file-row.local-current .file-path {
+      font-weight: 600;
     }
 
     .item-row {
@@ -545,6 +599,40 @@
       font-size: 11px;
     }
 
+    .view-meter {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 2px;
+      max-width: 100%;
+      vertical-align: middle;
+    }
+
+    .view-tick {
+      display: inline-block;
+      width: 4px;
+      height: 12px;
+      border-radius: 2px;
+      background: var(--muted);
+      opacity: 0.25;
+    }
+
+    .view-tick.watched {
+      background: #2e9e5b;
+      opacity: 1;
+    }
+
+    .view-tick.current {
+      width: 10px;
+      height: 12px;
+      background: transparent;
+      color: var(--accent);
+      opacity: 1;
+      font-size: 8px;
+      line-height: 12px;
+      text-align: center;
+    }
+
     .file-actions {
       display: flex;
       align-items: center;
@@ -554,8 +642,20 @@
       border-top: 1px dashed var(--border);
     }
 
-    .add-playlist-btn {
+    button.add-playlist-btn {
       font-size: 12px;
+      background: var(--card);
+      color: var(--accent);
+      border-color: var(--accent);
+      filter: none;
+    }
+
+    button.add-playlist-btn:hover:not(:disabled),
+    button.add-playlist-btn:focus-visible:not(:disabled) {
+      background: var(--accent);
+      color: var(--accent-text);
+      border-color: var(--accent);
+      filter: none;
     }
 
     .item-main {
@@ -946,6 +1046,27 @@
         lastServerOptionsKey = key;
       }
 
+      function libNormalizeLocalStatus(status) {
+        var s = String(status == null ? "" : status).toLowerCase();
+        return (s === "viewed" || s === "current") ? s : "unviewed";
+      }
+
+      function localStatusMeta(status) {
+        if (status === "viewed") {
+          return { glyph: "✓", next: "unviewed", title: "Локально: просмотрено — нажмите, чтобы снять отметку" };
+        }
+        if (status === "current") {
+          return { glyph: "▶", next: "viewed", title: "Локально: текущий (в процессе просмотра) — нажмите, чтобы отметить просмотренным" };
+        }
+        return { glyph: "○", next: "current", title: "Локально: не просмотрено — нажмите, чтобы отметить текущим" };
+      }
+
+      function playlistButtonLabelHtml(count, total, resumeNumber) {
+        if (count > 0) return 'Смотреть (<span class="sel-count">' + count + "</span>)";
+        if (resumeNumber) return "Продолжить просмотр с " + String(Number(resumeNumber));
+        return 'Смотреть (<span class="sel-count">' + total + "</span>)";
+      }
+
       function renderMain(state) {
         state = state || {};
         lastState = state;
@@ -1039,6 +1160,7 @@
           var expandable = files.length > 1;
           var expanded = expandable && !!expandedKeys[tKey];
           var selectedMap = selectedFilesByKey[tKey] || {};
+          var localMap = t.localStatuses && typeof t.localStatuses === "object" ? t.localStatuses : {};
           var meta = "";
           if (t.serverLabel) {
             meta += '<span class="badge" title="' + escapeHtml(t.server || "") + '">' + escapeHtml(t.serverLabel) + "</span>";
@@ -1055,6 +1177,29 @@
           if (files.length > 1) {
             meta += "<span>файлов: " + escapeHtml(String(files.length)) + "</span>";
           }
+          // «Градусник» локального просмотра: отметка на каждый файл торрента;
+          // просмотренные — яркие, текущий файл — стрелка.
+          var viewedCount = 0;
+          var currentNumber = 0;
+          var meterTicks = "";
+          for (var mf = 0; mf < files.length; mf++) {
+            var mfile = files[mf] || {};
+            var mid = String(mfile.id);
+            var mlocal = libNormalizeLocalStatus(localMap[mid]);
+            if (mlocal === "viewed") viewedCount++;
+            if (mlocal === "current") {
+              currentNumber = mf + 1;
+              meterTicks += '<span class="view-tick current" title="Текущий файл">▶</span>';
+            } else {
+              meterTicks += '<span class="view-tick' + (mlocal === "viewed" ? " watched" : "") + '"></span>';
+            }
+          }
+          if (files.length) {
+            var meterTitle = "Локально просмотрено " + viewedCount + " из " + files.length + " файлов" +
+              (currentNumber ? ", текущий: файл " + currentNumber : "");
+            meta += '<span class="view-meter" title="' + escapeHtml(meterTitle) +
+              '" aria-label="' + escapeHtml(meterTitle) + '">' + meterTicks + "</span>";
+          }
           meta += '<span class="hash" title="' + escapeHtml(t.hash) + '">' + escapeHtml(shortHash(t.hash)) + "</span>";
 
           var selectedCount = 0;
@@ -1062,8 +1207,16 @@
             var sf = files[sc] || {};
             if (sf.media && selectedMap[String(sf.id)]) selectedCount++;
           }
-          // Единая кнопка: без выбранных файлов — все файлы торрента, с выбранными — выбранные.
-          var buttonCount = selectedCount > 0 ? selectedCount : files.length;
+          // Продолжение просмотра: остановка/следующий непросмотренный медиафайл (если флажки не выбраны).
+          var resume = t.resume && t.resume.fileId !== undefined && t.resume.fileId !== null ? t.resume : null;
+          var resumeNumber = resume && isFinite(Number(resume.fileNumber)) && Number(resume.fileNumber) > 0
+            ? Math.trunc(Number(resume.fileNumber)) : 0;
+          var addBtnLabel = playlistBusy
+            ? "Добавление…"
+            : playlistButtonLabelHtml(selectedCount, files.length, resumeNumber);
+          var addBtnTitle = (!playlistBusy && selectedCount === 0 && resumeNumber)
+            ? "Файлы торрента в плейлист; запуск с файла " + resumeNumber
+            : "";
 
           var toggleHtml = expandable
             ? '<button class="icon-btn expand-btn' + (expanded ? " expanded" : "") + '" data-key="' + escapeHtml(tKey) +
@@ -1079,13 +1232,26 @@
               var fid = String(f.id);
               var isMedia = !!f.media;
               var checked = isMedia && !!selectedMap[fid];
-              var viewed = !!(t.viewedFiles && t.viewedFiles[fid]);
-              filesHtml += '<label class="file-row' + (isMedia ? "" : " non-media") + (viewed ? " viewed" : "") +
+              var localStatus = libNormalizeLocalStatus(localMap[fid]);
+              var localMeta = localStatusMeta(localStatus);
+              var serverViewed = !!(t.viewedFiles && t.viewedFiles[fid]);
+              filesHtml += '<label class="file-row' + (isMedia ? "" : " non-media") +
+                (localStatus !== "unviewed" ? " local-" + localStatus : "") +
                 '" title="' + escapeHtml(f.path || "") + '">' +
                 '<input type="checkbox" class="file-check" data-key="' + escapeHtml(tKey) + '" data-file-id="' + escapeHtml(fid) + '"' +
                 (isMedia ? (checked ? " checked" : "") : " disabled") + " />" +
                 '<span class="file-path">' + escapeHtml(f.path || fid) + "</span>" +
-                (viewed ? '<span class="file-viewed" title="Просмотрено" aria-label="Просмотрено">✓</span>' : "") +
+                '<button type="button" class="local-status-btn ' + localStatus +
+                  '" data-status="' + localStatus + '" data-next="' + localMeta.next +
+                  '" data-key="' + escapeHtml(tKey) +
+                  '" data-hash="' + escapeHtml(t.hash) + '" data-server="' + escapeHtml(t.server || "") +
+                  '" data-file-id="' + escapeHtml(fid) +
+                  '" title="' + escapeHtml(localMeta.title) +
+                  '" aria-label="' + escapeHtml(localMeta.title) + '">' + localMeta.glyph + "</button>" +
+                '<span class="file-server-mark' + (serverViewed ? " viewed" : "") +
+                  '" title="' + (serverViewed ? "На сервере: просмотрено (только чтение)" : "На сервере: не отмечено (только чтение)") +
+                  '" aria-label="' + (serverViewed ? "На сервере: просмотрено (только чтение)" : "На сервере: не отмечено (только чтение)") +
+                  '">С</span>' +
                 '<span class="file-size">' + escapeHtml(f.sizeLabel || "") + "</span>" +
                 "</label>";
             }
@@ -1104,9 +1270,11 @@
                 '<div class="item-actions">' +
                   '<button class="primary add-playlist-btn" data-key="' + escapeHtml(tKey) +
                     '" data-hash="' + escapeHtml(t.hash) + '" data-server="' + escapeHtml(t.server || "") +
-                    '" data-total-files="' + escapeHtml(String(files.length)) + '"' +
+                    '" data-total-files="' + escapeHtml(String(files.length)) +
+                    '" data-resume-number="' + escapeHtml(String(resumeNumber)) + '"' +
+                    (addBtnTitle ? ' title="' + escapeHtml(addBtnTitle) + '"' : "") +
                     (busy || busyKey || removing || playlistBusy ? " disabled" : "") + ">" +
-                    (playlistBusy ? "Добавление…" : 'Смотреть (<span class="sel-count">' + buttonCount + "</span>)") +
+                    addBtnLabel +
                   "</button>" +
                   '<button class="icon-btn danger remove-btn" data-hash="' + escapeHtml(t.hash) + '" data-server="' + escapeHtml(t.server || "") +
                     '" title="Удалить из TorrServer" aria-label="Удалить из TorrServer"' +
@@ -1153,10 +1321,21 @@
           var srv = btn.getAttribute("data-server");
           var torrent = findTorrentByKey(key);
           var ids = selectedIdsForTorrent(torrent, key);
+          var startFileId = null;
+          var startPosition = 0;
+          if (!ids.length && torrent && torrent.resume &&
+              torrent.resume.fileId !== undefined && torrent.resume.fileId !== null) {
+            startFileId = torrent.resume.fileId;
+            var rpos = Number(torrent.resume.position);
+            if (isFinite(rpos) && rpos > 0) startPosition = rpos;
+          }
           activeKey = key;
           sendUiStateNow();
           btn.disabled = true;
-          send("ui-add-playlist", { hash: hash, server: srv, ids: ids, activeKey: key });
+          send("ui-add-playlist", {
+            hash: hash, server: srv, ids: ids, activeKey: key,
+            startFileId: startFileId, startPosition: startPosition,
+          });
         }
 
         var removeButtons = listBody.querySelectorAll(".remove-btn");
@@ -1207,12 +1386,28 @@
                 var st = lastState || {};
                 var isBusy = st.busyKey === key || st.removingKey === key || st.playlistBusyKey === key;
                 btn.disabled = !!isBusy;
-                var cnt = btn.querySelector(".sel-count");
-                if (cnt) cnt.textContent = String(btnCount);
+                var rn = Number(btn.getAttribute("data-resume-number")) || 0;
+                btn.innerHTML = playlistButtonLabelHtml(count, total, rn);
+                btn.title = (count === 0 && rn) ? ("Файлы торрента в плейлист; запуск с файла " + rn) : "";
               }
             }
             setActiveRow(key);
             scheduleUiStateSend();
+          });
+        }
+        var localStatusButtons = listBody.querySelectorAll(".local-status-btn");
+        for (var uv = 0; uv < localStatusButtons.length; uv++) {
+          localStatusButtons[uv].addEventListener("click", function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (this.disabled) return;
+            this.disabled = true;
+            send("ui-local-status", {
+              hash: this.getAttribute("data-hash"),
+              server: this.getAttribute("data-server"),
+              fileId: this.getAttribute("data-file-id"),
+              status: this.getAttribute("data-next"),
+            });
           });
         }
         var addButtons = listBody.querySelectorAll(".add-playlist-btn");
@@ -1325,6 +1520,12 @@
       window.addEventListener("pagehide", function () {
         sendUiStateNow();
         send("ui-close", {});
+      });
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden) send("ui-visible", {});
+      });
+      window.addEventListener("focus", function () {
+        send("ui-visible", {});
       });
 
 

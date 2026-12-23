@@ -22,7 +22,10 @@ let pendingPlay = null;
 let currentFileLoaded = false;
 let externalPlaylistPlan = null;
 const PLAYER_SESSION_ID = "p-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e9).toString(36);
-const lastMarkedViewed = {};
+let preparedPlayback = null;
+let currentPlayback = null;
+let endSessionTimer = null;
+const END_SESSION_DELAY_MS = 1000;
 
 // Standalone-окно прогресса (ui.html) для текущего окна плеера.
 let uiInitialized = false;
@@ -332,13 +335,15 @@ function takePendingPlaylistPlan(source) {
     try { data = JSON.parse(String(content)); } catch (_) { data = null; }
     const at = Number(data && data.at);
     const stale = isFinite(at) && at > 0 && now - at > 10 * 60 * 1000;
-    if (!data || !data.url || !data.plan || stale) {
+    const startPos = Number(data && data.startPosition);
+    const hasStart = isFinite(startPos) && startPos > 0;
+    if (!data || !data.url || (!data.plan && !hasStart) || stale) {
       if (stale || !data) { try { file.delete(rel); } catch (_) {} }
       continue;
     }
     if (String(data.url) === String(source)) {
       try { file.delete(rel); } catch (_) {}
-      return data.plan;
+      return { plan: data.plan || null, startPosition: hasStart ? startPos : 0 };
     }
   }
   return null;
@@ -354,22 +359,175 @@ function emitLifecycleEvent(type) {
   }
 }
 
-function markViewedFromUrl(url) {
-  const parsed = lib.parseStreamSource(url);
-  if (!parsed || !parsed.hash || !parsed.fileId) return;
-  const key = parsed.server + "|" + parsed.hash + "|" + parsed.fileId;
-  if (lastMarkedViewed[key]) return;
-  lastMarkedViewed[key] = true;
+function prepareViewSession(source) {
+  const parsed = lib.parseStreamSource(source);
+  if (!parsed || !parsed.hash || !parsed.fileId) {
+    preparedPlayback = null;
+    return null;
+  }
+  preparedPlayback = {
+    server: parsed.server,
+    hash: parsed.hash,
+    fileId: parsed.fileId,
+    url: String(source),
+  };
+  return preparedPlayback;
+}
+
+function loadLocalStatusMap() {
   try {
-    const args = lib.buildViewedSetArgs(parsed.server, parsed.hash, parsed.fileId, 0);
-    const promise = utils.exec("/usr/bin/curl", args);
-    if (promise && typeof promise.catch === "function") {
-      promise.catch(function (error) {
-        logError("viewed mark: " + getErrorMessage(error));
-      });
+    const raw = preferences.get("local_view_status");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function getLocalFileStatus(server, hash, fileId) {
+  const map = loadLocalStatusMap();
+  const key = server + "|" + hash;
+  const entry = map[key];
+  if (!entry || typeof entry !== "object") return "unviewed";
+  return lib.normalizeLocalStatus(entry[String(fileId)]);
+}
+
+function setLocalFileStatus(server, hash, fileId, status) {
+  try {
+    const map = loadLocalStatusMap();
+    lib.setLocalStatusEntry(map, server + "|" + hash, fileId, status);
+    const keys = Object.keys(map);
+    if (keys.length > 300) {
+      for (let i = 0; i < keys.length - 300; i++) delete map[keys[i]];
     }
+    preferences.set("local_view_status", JSON.stringify(map));
+    if (typeof preferences.sync === "function") preferences.sync();
   } catch (error) {
-    logError("viewed mark: " + getErrorMessage(error));
+    logError("local_view_status save: " + getErrorMessage(error));
+  }
+}
+
+function loadPlaybackStates() {
+  try {
+    const raw = preferences.get("playback_state");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function savePlaybackState(sess) {
+  if (!sess || !sess.server || !sess.hash) return;
+  if (!(sess.watched || sess.lastPos > 1)) return;
+  try {
+    const map = loadPlaybackStates();
+    map[sess.server + "|" + sess.hash] = {
+      fileId: sess.fileId,
+      position: Math.round((sess.lastPos || 0) * 10) / 10,
+      duration: Math.round((sess.duration || 0) * 10) / 10,
+      watched: !!sess.watched,
+      at: Date.now(),
+    };
+    const keys = Object.keys(map);
+    if (keys.length > 200) {
+      keys.sort(function (a, b) { return ((map[a] && map[a].at) || 0) - ((map[b] && map[b].at) || 0); });
+      for (let i = 0; i < keys.length - 200; i++) delete map[keys[i]];
+    }
+    preferences.set("playback_state", JSON.stringify(map));
+    if (typeof preferences.sync === "function") preferences.sync();
+  } catch (error) {
+    logError("playback_state save: " + getErrorMessage(error));
+  }
+}
+
+function clearEndSessionTimer() {
+  if (endSessionTimer) {
+    clearTimeout(endSessionTimer);
+    endSessionTimer = null;
+  }
+}
+
+
+function beginPlaybackSession(urlArg) {
+  clearEndSessionTimer();
+  const url = String(urlArg || "");
+  if (currentPlayback) finishPlaybackSession();
+  let sess = null;
+  if (preparedPlayback) {
+    if (!url || preparedPlayback.url === url) {
+      sess = preparedPlayback;
+    } else {
+      const p1 = lib.parseStreamSource(preparedPlayback.url);
+      const p2 = lib.parseStreamSource(url);
+      if (p1 && p2 && p1.server === p2.server && p1.hash === p2.hash && p1.fileId === p2.fileId) {
+        sess = preparedPlayback;
+      }
+    }
+  }
+  preparedPlayback = null;
+  if (!sess && url) {
+    const parsed = lib.parseStreamSource(url);
+    if (parsed && parsed.hash && parsed.fileId) {
+      sess = { server: parsed.server, hash: parsed.hash, fileId: parsed.fileId, url: url };
+    }
+  }
+  currentPlayback = sess;
+  if (!sess) return;
+  sess.prevStatus = getLocalFileStatus(sess.server, sess.hash, sess.fileId);
+  if (sess.prevStatus === "current") sess.prevStatus = "unviewed";
+  sess.watched = false;
+  sess.duration = 0;
+  sess.lastPos = 0;
+  // Локальный статус: файл в процессе просмотра (отметка-стрелка).
+  setLocalFileStatus(sess.server, sess.hash, sess.fileId, "current");
+  log("playback session: " + sess.hash + "/" + sess.fileId + " prevStatus=" + sess.prevStatus);
+}
+
+function completePlaybackSession(pos, duration) {
+  if (!currentPlayback || currentPlayback.watched) return;
+  currentPlayback.watched = true;
+  if (duration > 0) currentPlayback.duration = duration;
+  if (pos > currentPlayback.lastPos) currentPlayback.lastPos = pos;
+  // Просмотр >= 90%: сеанс считается просмотренным (локальный статус — по завершении/переключении).
+  savePlaybackState(currentPlayback);
+  log("watched >= 90%: " + currentPlayback.hash + "/" + currentPlayback.fileId);
+}
+
+function finishPlaybackSession() {
+  clearEndSessionTimer();
+  const sess = currentPlayback;
+  currentPlayback = null;
+  if (!sess) return;
+  if (!sess.watched && sess.duration > 0 && lib.isWatchedPosition(sess.lastPos, sess.duration)) {
+    sess.watched = true;
+  }
+  // Локальный статус: >=90% -> просмотрено; ранее просмотренный при ранней остановке остаётся viewed;
+  // иначе при наличии прогресса -> current (файл в процессе, продолжить с места остановки), иначе unviewed.
+  const target = sess.watched
+    ? "viewed"
+    : (sess.prevStatus === "viewed" ? "viewed" : (sess.lastPos > 0 ? "current" : "unviewed"));
+  setLocalFileStatus(sess.server, sess.hash, sess.fileId, target);
+  savePlaybackState(sess);
+}
+
+function onPlaybackPosition(posArg) {
+  if (!currentPlayback || currentPlayback.watched) return;
+  let pos = Number(posArg);
+  if (!isFinite(pos)) {
+    try { pos = Number(mpv.getNumber("time-pos")); } catch (_) { return; }
+  }
+  if (!isFinite(pos) || pos < 0) return;
+  if (pos > currentPlayback.lastPos) currentPlayback.lastPos = pos;
+  let dur = currentPlayback.duration;
+  if (!isFinite(dur) || dur <= 0) {
+    try { dur = Number(mpv.getNumber("duration")); } catch (_) { dur = 0; }
+    if (isFinite(dur) && dur > 0) currentPlayback.duration = dur;
+  }
+  if (currentPlayback.duration > 0 && lib.isWatchedPosition(pos, currentPlayback.duration)) {
+    completePlaybackSession(pos, currentPlayback.duration);
   }
 }
 
@@ -574,6 +732,8 @@ async function tryHandle(source, mode) {
     uiOpenProgress("Проверка TorrServer…", label);
 
     const target = await buildPlaybackTarget(parsed);
+    // Состояние просмотра до запроса потока (TorrServer отмечает viewed при открытии потока).
+    prepareViewSession(target.playUrl);
 
     // Имя текущей записи: при плейлисте — по имени файла (mpv пишет его в playlist-entry title),
     // иначе — название торрента с именем файла.
@@ -616,12 +776,34 @@ function setupHooks() {
   mpv.addHook("on_load", 50, async function (next) {
     try {
       const source = currentSource();
+      clearEndSessionTimer();
       if (lib.parseTorrentSource(source)) {
+        if (currentPlayback) finishPlaybackSession();
         await tryHandle(source, "rewrite");
       } else {
+        if (currentPlayback) {
+          // Переключение/новый файл: предыдущий сеанс завершаем как остановку.
+          // Отметка о просмотре ставится только при достижении 90% (completePlaybackSession).
+          finishPlaybackSession();
+        }
+        if (lib.parseStreamSource(source)) {
+          prepareViewSession(source);
+        }
         if (!externalPlaylistPlan && lib.parseStreamSource(source)) {
-          const pendingPlan = takePendingPlaylistPlan(source);
-          if (pendingPlan) externalPlaylistPlan = pendingPlan;
+          const pending = takePendingPlaylistPlan(source);
+          if (pending) {
+            if (pending.plan && Array.isArray(pending.plan.entries) && pending.plan.entries.length) {
+              externalPlaylistPlan = pending.plan;
+            }
+            if (pending.startPosition > 0) {
+              try {
+                mpv.set("file-local-options/start", String(pending.startPosition));
+              } catch (error) {
+                logError("start position: " + getErrorMessage(error));
+              }
+              log("resume position: " + pending.startPosition);
+            }
+          }
         }
         if (externalPlaylistPlan) {
           const ci = Number.isInteger(externalPlaylistPlan.chosenIndex) ? externalPlaylistPlan.chosenIndex : -1;
@@ -653,9 +835,7 @@ function setupHooks() {
 
   safeEventOn("iina.file-loaded", function (urlArg) {
     currentFileLoaded = true;
-    // Отмечаем файл просмотренным в TorrServer (POST /viewed action=set).
-    if (pendingPlay && pendingPlay.playUrl) markViewedFromUrl(pendingPlay.playUrl);
-    if (typeof urlArg === "string" && urlArg) markViewedFromUrl(urlArg);
+    beginPlaybackSession(typeof urlArg === "string" ? urlArg : "");
     if (pendingPlay) finishPendingPlayback(true);
     if (externalPlaylistPlan) {
       const plan = externalPlaylistPlan;
@@ -663,10 +843,21 @@ function setupHooks() {
       applyPlaylistPlan(plan);
     }
   });
+  safeEventOn("mpv.time-pos.changed", onPlaybackPosition);
   safeEventOn("mpv.end-file", function () {
     if (pendingPlay) finishPendingPlayback(false);
+    clearEndSessionTimer();
+    if (currentPlayback) {
+      // Даём шанс прийти on_load следующего файла плейлиста (завершит сеанс как остановку);
+      // если нового файла нет — по таймауту фиксируем остановку.
+      endSessionTimer = setTimeout(function () {
+        endSessionTimer = null;
+        finishPlaybackSession();
+      }, END_SESSION_DELAY_MS);
+    }
   });
   safeEventOn("iina.window-will-close", function () {
+    finishPlaybackSession();
     if (pendingPlay) finishPendingPlayback(false);
     // «Загружать при запуске IINA»: сообщаем global-входу о закрытии окна плеера,
     // чтобы после просмотра открыть окно TorrServer.
@@ -712,6 +903,7 @@ safeEventOn("iina.window-loaded", function () {
 // При завершении IINA player core останавливает mpv (mpv.shutdown) — сообщаем global-входу,
 // чтобы он не открывал окно TorrServer в процессе выхода из приложения.
 safeEventOn("mpv.shutdown", function () {
+  finishPlaybackSession();
   emitLifecycleEvent("app-terminating");
 });
 
