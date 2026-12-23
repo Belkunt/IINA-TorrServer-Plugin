@@ -49,8 +49,8 @@
   </ul>
 
   <h3>Локальный TorrServer</h3>
-  <p>Плагин ищет локально установленный TorrServer (стандартные пути, LaunchDaemons/LaunchAgents,
-    процессы, Spotlight/поиск по диску), проверяет его версию и сравнивает с последним официальным
+  <p>Плагин ищет локально установленный TorrServer (стандартные пути `/Users/Shared/TorrServer`, LaunchDaemons/LaunchAgents `torrserver.plist`,
+    процессы, Spotlight/поиск по диску, а также путь TorrServerMacInstaller в `~/Library/Application Support/TorrServerMacInstaller`), проверяет его версию и сравнивает с последним официальным
     релизом YouROK/TorrServer. Если TorrServer не найден, в окне вместо «Веб-интерфейс» показывается
     кнопка <b>«Установить TorrServer»</b> — она запускает официальный скрипт установки в Terminal.
     Если локальная версия устарела, появляется кнопка <b>«Обновить»</b>. Версии серверов из

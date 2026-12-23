@@ -1,5 +1,12 @@
 # История изменений
 
+## 1.4.1 — 2026-12-23
+
+- Поиск локального TorrServer дополнен путём стороннего установщика TorrServerMacInstaller
+  (`~/Library/Application Support/TorrServerMacInstaller` / `bin`); учтены пути официального
+  `installTorrServerMac.sh` (`/Users/Shared/TorrServer`, `~/Library/LaunchAgents/torrserver.plist`,
+  `/Library/LaunchDaemons/torrserver.plist`).
+
 ## 1.4.0 — 2026-12-23
 
 - Добавлена проверка локального TorrServer (известные пути, LaunchDaemons/LaunchAgents, процессы,
