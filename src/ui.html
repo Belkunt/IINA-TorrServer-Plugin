@@ -1076,18 +1076,8 @@
         return 'Смотреть (<span class="sel-count">' + total + "</span>)";
       }
 
-      function renderMain(state) {
-        state = state || {};
-        lastState = state;
-        var allTorrents = Array.isArray(state.torrents) ? state.torrents : [];
-        var scrollTop = listBody.scrollTop;
-        var busyKey = state.busyKey || "";
-        var removingKey = state.removingKey || "";
-        var playlistBusyKey = state.playlistBusyKey || "";
-        var loading = !!state.loading;
-        var localServer = state.localServer && typeof state.localServer === "object" ? state.localServer : {};
-        var error = state.error || localServer.error || "";
-        var servers = Array.isArray(state.servers) ? state.servers : [];
+      function renderLocalServerControls(localServer) {
+        localServer = localServer || {};
         if (webBtn) {
           if (!localServer.checked) {
             webBtn.textContent = "Веб-интерфейс";
@@ -1112,6 +1102,21 @@
             ? "Обновить TorrServer: " + (localServer.version || "?") + " → " + localServer.latestVersion
             : "Обновить TorrServer";
         }
+      }
+
+      function renderMain(state) {
+        state = state || {};
+        lastState = state;
+        var allTorrents = Array.isArray(state.torrents) ? state.torrents : [];
+        var scrollTop = listBody.scrollTop;
+        var busyKey = state.busyKey || "";
+        var removingKey = state.removingKey || "";
+        var playlistBusyKey = state.playlistBusyKey || "";
+        var loading = !!state.loading;
+        var localServer = state.localServer && typeof state.localServer === "object" ? state.localServer : {};
+        var error = state.error || localServer.error || "";
+        var servers = Array.isArray(state.servers) ? state.servers : [];
+        renderLocalServerControls(localServer);
 
         if (state.settings && !settingsOpen) fillSettings(state.settings);
         updateServerFilter(servers);
@@ -1133,17 +1138,17 @@
           var srvClass;
           var srvTitle;
           if (srvPending) {
-            srvText = (srv.label || srv.url || "") + " · проверка…";
+            srvText = (srv.label || "сервер") + " · проверка…";
             srvClass = "";
-            srvTitle = "Проверка доступности " + (srv.url || "");
+            srvTitle = "Проверка доступности " + (srv.label || "сервера");
           } else if (srvOk) {
-            srvText = (srv.label || srv.url || "") + " · " + (srv.version || "ok");
+            srvText = (srv.label || "сервер") + " · " + (srv.version || "ok");
             srvClass = "ok";
-            srvTitle = srv.url + " · " + srv.version;
+            srvTitle = (srv.label || "сервер") + " · " + srv.version;
           } else {
-            srvText = (srv.label || srv.url || "") + " · недоступен";
+            srvText = (srv.label || "сервер") + " · недоступен";
             srvClass = "err";
-            srvTitle = srv.error || srv.url || "";
+            srvTitle = srv.error || srv.label || "";
           }
           pills += '<span class="server-pill ' + srvClass + '" title="' + escapeHtml(srvTitle) + '">' + escapeHtml(srvText) + "</span>";
         }
@@ -1166,7 +1171,6 @@
         }
         refreshBtn.disabled = loading;
         refreshBtn.classList.toggle("loading", loading);
-        webBtn.disabled = !servers.length;
         openTorrentBtn.disabled = loading;
 
         if (!torrents.length) {
@@ -1197,7 +1201,7 @@
           var localMap = t.localStatuses && typeof t.localStatuses === "object" ? t.localStatuses : {};
           var meta = "";
           if (t.serverLabel) {
-            meta += '<span class="badge" title="' + escapeHtml(t.server || "") + '">' + escapeHtml(t.serverLabel) + "</span>";
+            meta += '<span class="badge" title="' + escapeHtml(t.serverLabel) + '">' + escapeHtml(t.serverLabel) + "</span>";
           }
           if (t.statusLabel) {
             meta += '<span class="badge ' + badgeClass(t.stat) + '">' + escapeHtml(t.statusLabel) + "</span>";
@@ -1212,17 +1216,20 @@
             meta += "<span>файлов: " + escapeHtml(String(files.length)) + "</span>";
           }
           // «Градусник» локального просмотра: отметка на каждый файл торрента;
-          // просмотренные — яркие, текущий файл — стрелка.
+          // просмотренные — яркие, текущий файл — стрелка. Номера — среди медиафайлов
+          // (как в resume.fileNumber и кнопке «Продолжить просмотр с N»).
           var viewedCount = 0;
+          var mediaCount = 0;
           var currentNumber = 0;
           var meterTicks = "";
           for (var mf = 0; mf < files.length; mf++) {
             var mfile = files[mf] || {};
             var mid = String(mfile.id);
             var mlocal = libNormalizeLocalStatus(localMap[mid]);
+            if (mfile.media) mediaCount++;
             if (mlocal === "viewed") viewedCount++;
             if (mlocal === "current") {
-              currentNumber = mf + 1;
+              currentNumber = mfile.media ? mediaCount : (mf + 1);
               meterTicks += '<span class="view-tick current" title="Текущий файл">▶</span>';
             } else {
               meterTicks += '<span class="view-tick' + (mlocal === "viewed" ? " watched" : "") + '"></span>';
@@ -1230,7 +1237,7 @@
           }
           if (files.length) {
             var meterTitle = "Локально просмотрено " + viewedCount + " из " + files.length + " файлов" +
-              (currentNumber ? ", текущий: файл " + currentNumber : "");
+              (currentNumber ? ", текущий: медиафайл " + currentNumber : "");
             meta += '<span class="view-meter" title="' + escapeHtml(meterTitle) +
               '" aria-label="' + escapeHtml(meterTitle) + '">' + meterTicks + "</span>";
           }
@@ -1247,7 +1254,7 @@
             ? Math.trunc(Number(resume.fileNumber)) : 0;
           var addBtnLabel = playlistBusy
             ? "Добавление…"
-            : playlistButtonLabelHtml(selectedCount, files.length, resumeNumber);
+            : playlistButtonLabelHtml(selectedCount, mediaCount, resumeNumber);
           var addBtnTitle = (!playlistBusy && selectedCount === 0 && resumeNumber)
             ? "Файлы торрента в плейлист; запуск с файла " + resumeNumber
             : "";
@@ -1413,7 +1420,9 @@
             if (itemEl) {
               var torrent = findTorrentByKey(key);
               var count = selectedIdsForTorrent(torrent, key).length;
-              var total = torrent && Array.isArray(torrent.files) ? torrent.files.length : count;
+              var total = torrent && Array.isArray(torrent.files)
+                ? torrent.files.filter(function (f) { return f && f.media; }).length
+                : count;
               var btnCount = count > 0 ? count : total;
               var btn = itemEl.querySelector(".add-playlist-btn");
               if (btn) {
@@ -1521,7 +1530,7 @@
           send("ui-register-torrent-handler", { id: requestId });
           if (registerTorrentTimer) clearInterval(registerTorrentTimer);
           registerTorrentTimer = setInterval(function () {
-            if (Date.now() - registerTorrentStartedAt > 15000) {
+            if (Date.now() - registerTorrentStartedAt > 65000) {
               clearInterval(registerTorrentTimer);
               registerTorrentTimer = null;
               registerTorrentPendingId = "";
@@ -1559,7 +1568,6 @@
           }
           showView("main");
           stopTimer();
-          setSettingsOpen(false);
           renderMain(data);
         });
         window.iina.onMessage("torrent-handler-result", function (data) {

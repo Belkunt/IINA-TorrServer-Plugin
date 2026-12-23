@@ -18,6 +18,7 @@ jobs:
       - name: Build .iinaplgz
         run: |
           set -euo pipefail
+          test -x src/bin/clear_torrent_handler
           VERSION="$(python3 -c "import json; print(json.load(open('Info.json'))['version'])")"
           ASSET="com.oleg.iina-torrserver-${VERSION}.iinaplgz"
           rm -f "$ASSET"

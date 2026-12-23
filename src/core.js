@@ -6,6 +6,7 @@
  */
 
 const DEFAULT_SERVER_URL = "http://localhost:8090";
+const PLUGIN_DISPLAY_NAME = "IINA to TorrServer Plugin by AiCoding";
 
 const VIDEO_EXTENSIONS = [
   "mp4", "m4v", "mkv", "webm", "mov", "ts", "m2ts", "mts", "mpg", "mpeg", "mpe",
@@ -432,7 +433,7 @@ function redactUrl(value) {
 }
 
 function serverLabel(url) {
-  return normalizeServerUrl(url).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  return redactUrl(normalizeServerUrl(url)).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 }
 
 /**
@@ -462,7 +463,7 @@ function combineServerResults(results) {
       version: r.version || "",
       ok: ok,
       pending: false,
-      error: ok ? "" : String(r.error || "TorrServer недоступен по адресу " + url),
+      error: ok ? "" : String(r.error || "TorrServer недоступен по адресу " + redactUrl(url)),
     });
     if (!ok) continue;
     okCount++;
@@ -948,6 +949,20 @@ function isTorrServerUpdateAvailable(installed, latest) {
   return compareTorrServerVersions(latest, installed) > 0;
 }
 
+function isTrustedTorrServerBinaryPath(path) {
+  const p = String(path == null ? "" : path);
+  if (!p || p.charAt(0) !== "/" || p.indexOf("..") >= 0 || p.indexOf("\0") >= 0) return false;
+  const base = p.split("/").pop();
+  const official = /^TorrServer(?:-gst)?-darwin-(?:arm64|amd64)$/.test(base);
+  if (!official && base !== "TorrServer") return false;
+  if (p.indexOf("/Users/Shared/TorrServer/") === 0) return true;
+  if (/^\/Users\/[^/]+\/Library\/Application Support\/TorrServerMacInstaller\/bin\/(?:TorrServer(?:-gst)?-darwin-(?:arm64|amd64)|TorrServer)$/.test(p)) return true;
+  if (p === "/usr/local/bin/" + base || p === "/opt/homebrew/bin/" + base) return true;
+  if (/^\/Applications\/TorrServer\.app\/Contents\/MacOS\/(?:TorrServer(?:-gst)?-darwin-(?:arm64|amd64)|TorrServer)$/.test(p)) return true;
+  if (/^\/Users\/[^/]+\/Applications\/TorrServer\.app\/Contents\/MacOS\/(?:TorrServer(?:-gst)?-darwin-(?:arm64|amd64)|TorrServer)$/.test(p)) return true;
+  return false;
+}
+
 function filterTorrServerBinaryPaths(text) {
   const lines = String(text == null ? "" : text).split(/\r?\n/);
   const out = [];
@@ -955,8 +970,7 @@ function filterTorrServerBinaryPaths(text) {
   for (let i = 0; i < lines.length; i++) {
     const line = String(lines[i] || "").trim();
     if (!line || line.length > 2048) continue;
-    const base = line.split("/").pop();
-    if (!/^TorrServer(?:-gst)?-darwin-(?:arm64|amd64)$/.test(base) && base !== "TorrServer") continue;
+    if (!isTrustedTorrServerBinaryPath(line)) continue;
     if (seen[line]) continue;
     seen[line] = true;
     out.push(line);
@@ -970,8 +984,15 @@ function isLocalServerUrl(url) {
   return /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(s);
 }
 
+
+function isOfficialLocalTorrServerPath(path) {
+  const p = String(path == null ? "" : path);
+  return p.indexOf("/Users/Shared/TorrServer/") === 0 || p === "/Users/Shared/TorrServer";
+}
+
 module.exports = {
   DEFAULT_SERVER_URL: DEFAULT_SERVER_URL,
+  PLUGIN_DISPLAY_NAME: PLUGIN_DISPLAY_NAME,
   VIDEO_EXTENSIONS: VIDEO_EXTENSIONS,
   PREFERRED_VIDEO_EXTENSIONS: PREFERRED_VIDEO_EXTENSIONS,
   AUDIO_EXTENSIONS: AUDIO_EXTENSIONS,
@@ -1035,4 +1056,6 @@ module.exports = {
   isTorrServerUpdateAvailable: isTorrServerUpdateAvailable,
   filterTorrServerBinaryPaths: filterTorrServerBinaryPaths,
   isLocalServerUrl: isLocalServerUrl,
+  isOfficialLocalTorrServerPath: isOfficialLocalTorrServerPath,
+  isTrustedTorrServerBinaryPath: isTrustedTorrServerBinaryPath,
 };

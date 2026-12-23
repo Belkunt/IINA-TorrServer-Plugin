@@ -4,7 +4,7 @@
  * Глобальный вход плагина TorrServer (globalEntry).
  * Загружается при старте IINA и работает даже без открытого окна плеера:
  * пункты меню «Плагины → IINA to TorrServer Plugin by AiCoding», окно списка торрентов и диалог открытия .torrent.
- * Воспроизведение запускается через global.createPlayerInstance({ url }).
+ * Воспроизведение открывается в обычном окне IINA через `/usr/bin/open iina://open?...`.
  * Перехват .torrent, открытого в плеере, выполняет основной вход (index.js).
  */
 
@@ -12,7 +12,7 @@ const { file, global: globalAPI, menu, preferences, standaloneWindow, utils } = 
 const lib = require("./core.js");
 
 const PLUGIN = "torrserver";
-const ATTEMPT_LABEL = "IINA to TorrServer Plugin by AiCoding";
+const ATTEMPT_LABEL = lib.PLUGIN_DISPLAY_NAME;
 const STARTUP_OPEN_DELAY_MS = 1000;
 const REOPEN_DELAY_MS = 500;
 const DEFAULT_WINDOW_SIZE = { width: 820, height: 580 };
@@ -236,9 +236,6 @@ function ensureUi() {
     standaloneWindow.onMessage("ui-refresh", function () {
       void fetchTorrentsList();
       void refreshLocalTorrServerStatus(false, true);
-    });
-    standaloneWindow.onMessage("ui-play", function (payload) {
-      void playTorrentFromList(payload && payload.hash, payload && payload.server);
     });
     standaloneWindow.onMessage("ui-open-web", function () {
       openWebInterface();
@@ -706,11 +703,12 @@ async function resolveChosenFile(picked, status) {
 
 async function buildPlaybackTarget(parsed) {
   const base = getServerUrl();
-  uiProgress("Проверка TorrServer…", base);
+  const safeBase = lib.redactUrl(base);
+  uiProgress("Проверка TorrServer…", safeBase);
   const version = await fetchServerVersion(base);
   if (!version) {
     throw userError(
-      "TorrServer недоступен по адресу " + base + ".\n\n" +
+      "TorrServer недоступен по адресу " + safeBase + ".\n\n" +
         "Проверьте, что сервис запущен (launchctl list | grep torrserver), " +
         "и адрес сервера в настройках плагина TorrServer.",
     );
@@ -749,19 +747,25 @@ async function createPlayerForUrl(playUrl, playlistPlan, startPosition) {
   const startPos = isFinite(sp) && sp > 0 ? Math.round(sp * 10) / 10 : 0;
   // План плейлиста / позиция продолжения передаются новому окну через файл в @data (основной вход
   // забирает его в on_load: план плейлиста и file-local-options/start).
+  let pendingRel = "";
   if (hasPlan || startPos > 0) {
     if (typeof file === "undefined" || !file || typeof file.write !== "function") {
       throw userError("Файловый API IINA недоступен для передачи плейлиста.");
     }
-    const name = "@data/pending-playlist-" + Date.now() + "-" +
+    pendingRel = "@data/pending-playlist-" + Date.now() + "-" +
       Math.floor(Math.random() * 1e6).toString(36) + ".json";
-    file.write(name, JSON.stringify({
+    file.write(pendingRel, JSON.stringify({
       url: playUrl,
       plan: hasPlan ? playlistPlan : null,
       startPosition: startPos,
       at: Date.now(),
     }));
   }
+  const cleanupPending = function () {
+    if (!pendingRel) return;
+    try { if (file && typeof file.delete === "function") file.delete(pendingRel); } catch (_) { /* ignore */ }
+    pendingRel = "";
+  };
   // Открываем обычное окно IINA через URL-схему (utils.open в IINA 1.5.1 не поддерживает
   // пользовательские схемы; /usr/bin/open передаёт iina:// активному экземпляру IINA).
   // Не createPlayerInstance: управляемые окна IINA закрывает при перезагрузке плагинов,
@@ -772,13 +776,15 @@ async function createPlayerForUrl(playUrl, playlistPlan, startPosition) {
   try {
     res = await utils.exec("/usr/bin/open", [schemeUrl]);
   } catch (error) {
+    cleanupPending();
     throw userError("Не удалось открыть новое окно плеера IINA: " + getErrorMessage(error));
   }
   if (!res || res.status !== 0) {
+    cleanupPending();
     const detail = res && res.stderr ? String(res.stderr).trim() : "";
     throw userError("Не удалось открыть новое окно плеера IINA" + (detail ? ": " + detail : "."));
   }
-  log("player window opened: " + playUrl + (hasPlan ? " (playlist " + playlistPlan.entries.length + ")" : "") +
+  log("player window opened: " + lib.redactUrl(playUrl) + (hasPlan ? " (playlist " + playlistPlan.entries.length + ")" : "") +
     (startPos > 0 ? " start=" + startPos : ""));
   return true;
 }
@@ -906,9 +912,20 @@ const LOCAL_TORRSERVER_DISCOVERY_SCRIPT = [
   "  [ -n \"$1\" ] || return 0",
   "  [ -f \"$1\" ] && [ -x \"$1\" ] && printf '%s\\n' \"$1\"",
   "}",
-  "for p in /Users/Shared/TorrServer/TorrServer-darwin-arm64 /Users/Shared/TorrServer/TorrServer-darwin-amd64 /Users/Shared/TorrServer/TorrServer-gst-darwin-arm64 /Users/Shared/TorrServer/TorrServer-gst-darwin-amd64 /usr/local/bin/TorrServer /opt/homebrew/bin/TorrServer /Applications/TorrServer.app/Contents/MacOS/TorrServer \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller/bin/TorrServer-darwin-arm64\" \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller/bin/TorrServer-darwin-amd64\" \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller/bin/TorrServer\"; do",
-  "  emit \"$p\"",
+  "ARCH_TAG=arm64",
+  "if [ \"$(/usr/bin/uname -m 2>/dev/null)\" = \"x86_64\" ]; then ARCH_TAG=amd64; fi",
+  "OTHER_TAG=arm64",
+  "if [ \"$ARCH_TAG\" = \"arm64\" ]; then OTHER_TAG=amd64; fi",
+  "for tag in \"$ARCH_TAG\" \"$OTHER_TAG\"; do",
+  "  emit \"/Users/Shared/TorrServer/TorrServer-darwin-$tag\"",
+  "  emit \"/Users/Shared/TorrServer/TorrServer-gst-darwin-$tag\"",
+  "  emit \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller/bin/TorrServer-darwin-$tag\"",
   "done",
+  "emit \"/usr/local/bin/TorrServer\"",
+  "emit \"/opt/homebrew/bin/TorrServer\"",
+  "emit \"/Applications/TorrServer.app/Contents/MacOS/TorrServer\"",
+  "emit \"$HOME_DIR/Applications/TorrServer.app/Contents/MacOS/TorrServer\"",
+  "emit \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller/bin/TorrServer\"",
   "for plist in /Library/LaunchDaemons/torrserver.plist /Library/LaunchAgents/torrserver.plist \"$HOME_DIR/Library/LaunchAgents/torrserver.plist\"; do",
   "  [ -f \"$plist\" ] || continue",
   "  p=$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - \"$plist\" 2>/dev/null || true)",
@@ -922,14 +939,14 @@ const LOCAL_TORRSERVER_DISCOVERY_SCRIPT = [
   "    TorrServer|TorrServer-darwin-arm64|TorrServer-darwin-amd64|TorrServer-gst-darwin-*) emit \"$p\" ;;",
   "  esac",
   "done",
-  "/usr/bin/mdfind -onlyin /Users/Shared -onlyin /usr/local -onlyin /opt/homebrew -onlyin /Applications -onlyin \"$HOME_DIR/Applications\" -onlyin \"$HOME_DIR\" -onlyin \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller\" -name TorrServer 2>/dev/null | while IFS= read -r p; do",
+  "/usr/bin/mdfind -onlyin /Users/Shared -onlyin /usr/local -onlyin /opt/homebrew -onlyin /Applications -onlyin \"$HOME_DIR/Applications\" -onlyin \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller\" -name TorrServer 2>/dev/null | while IFS= read -r p; do",
   "  case \"${p##*/}\" in",
   "    TorrServer|TorrServer-darwin-*|TorrServer-gst-darwin-*) emit \"$p\" ;;",
   "  esac",
   "done",
-  "for dir in /Users/Shared/TorrServer \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller\" \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller/bin\" \"$HOME_DIR/Applications\" \"$HOME_DIR/TorrServer\" /Applications /usr/local/bin /opt/homebrew/bin; do",
+  "for dir in /Users/Shared/TorrServer \"$HOME_DIR/Library/Application Support/TorrServerMacInstaller/bin\" \"$HOME_DIR/Applications/TorrServer.app/Contents/MacOS\" /usr/local/bin /opt/homebrew/bin; do",
   "  [ -d \"$dir\" ] || continue",
-  "  /usr/bin/find \"$dir\" -maxdepth 3 -type f \\( -name 'TorrServer' -o -name 'TorrServer-darwin-*' -o -name 'TorrServer-gst-darwin-*' \\) -perm -111 -print 2>/dev/null | head -20 | while IFS= read -r p; do emit \"$p\"; done",
+  "  /usr/bin/find \"$dir\" -maxdepth 2 -type f \\( -name 'TorrServer' -o -name 'TorrServer-darwin-*' -o -name 'TorrServer-gst-darwin-*' \\) -perm -111 -print 2>/dev/null | head -20 | while IFS= read -r p; do emit \"$p\"; done",
   "done",
   "exit 0"
 ].join("\n");
@@ -1048,7 +1065,7 @@ async function refreshLocalTorrServerStatus(forceLatest, forceCheck) {
       }
       const detected = !!(binaryPath || echoInfo);
       const latestVersion = await fetchLatestTorrServerVersion(forceLatest);
-      const officialLocal = binaryPath.indexOf("/Users/Shared/TorrServer/") === 0;
+      const officialLocal = lib.isOfficialLocalTorrServerPath(binaryPath);
       const updateAvailable = !!(officialLocal && binaryPath && version && latestVersion && lib.isTorrServerUpdateAvailable(version, latestVersion));
       const installing = localServerInstallInFlight ? (localServerState.installing || "install") : "";
       localServerState = {
@@ -1128,6 +1145,12 @@ async function installOrUpdateTorrServer(mode) {
     const scriptPath = installDir + "/installTorrServerMac.sh";
     const dl = await utils.exec("/usr/bin/curl", ["-fsSL", "-m", "30", "-o", scriptPath, TORRSERVER_INSTALL_SCRIPT_URL]);
     if (!dl || dl.status !== 0) throw new Error("Не удалось загрузить официальный скрипт установки TorrServer");
+    let scriptText = "";
+    try { scriptText = String(file.read(scriptPath) || ""); } catch (_) { scriptText = ""; }
+    if (scriptText.length < 100 || scriptText.indexOf("#!/usr/bin/env bash") !== 0 ||
+        scriptText.indexOf("TorrServer") < 0) {
+      throw new Error("Загруженный скрипт установки TorrServer не прошёл проверку");
+    }
     await utils.exec("/bin/chmod", ["755", scriptPath]);
     const wrapperRel = "@data/torrserver-install/run_torrserver_" + action + ".command";
     const wrapperPath = installDir + "/run_torrserver_" + action + ".command";
@@ -1175,8 +1198,17 @@ function listPayload() {
 
 function showMainWithError(message) {
   logError(message);
+  const wasOpen = uiMode === "list";
   uiMode = "list";
+  if (!ensureUi()) {
+    void showErrorDialog(message);
+    return;
+  }
   void applyMainFrame(false);
+  if (!wasOpen) {
+    try { standaloneWindow.open(); } catch (error) { logError("showMainWithError open: " + getErrorMessage(error)); }
+    startGeometryPolling();
+  }
   const payload = listPayload();
   payload.loading = false;
   payload.error = message;
@@ -1211,6 +1243,9 @@ function saveSettingsFromUi(payload) {
     error: "",
     updatedAt: listState.updatedAt || 0,
   };
+  // Настройки серверов могли измениться — останавливаем старые SSE-подписки и сбрасываем кэш.
+  stopEventSubscriptions();
+  eventCapabilityCache = {};
   uiMode = "list";
   void applyMainFrame(false);
   uiPost("show-list", listPayload());
@@ -1244,7 +1279,7 @@ async function loadServerProgressive(url, gen, serversOrder) {
       pending: false,
       ok: false,
       version: "",
-      error: "TorrServer недоступен по адресу " + url + ".",
+      error: "TorrServer недоступен по адресу " + lib.redactUrl(url) + ".",
       torrents: [],
     };
     rebuildListStateFromResults(serversOrder);
@@ -1526,9 +1561,10 @@ async function runEventStream(sub) {
 
 async function ensureEventSubscription(url) {
   const key = lib.normalizeServerUrl(url);
+  const gen = listGeneration;
   if (eventSubs[key]) return;
   const endpoint = await detectEventEndpoint(key);
-  if (!endpoint || eventSubs[key]) return;
+  if (gen !== listGeneration || !endpoint || eventSubs[key]) return;
   const safe = lib.serverLabel(key).replace(/[^a-zA-Z0-9._-]/g, "_");
   let pidFile = "";
   try {
@@ -1548,7 +1584,7 @@ async function ensureEventSubscription(url) {
   } catch (_) {
     // ignore
   }
-  if (eventSubs[key]) return;
+  if (gen !== listGeneration || eventSubs[key]) return;
   const sub = {
     url: key,
     endpoint: endpoint,
@@ -1644,6 +1680,7 @@ async function addSelectedFilesToPlaylist(hash, server, ids, activeKey, startFil
     if (uiMode === "list") {
       uiMode = null;
       stopGeometryPolling();
+      stopEventSubscriptions();
       try {
         standaloneWindow.close();
       } catch (_) {
@@ -1737,52 +1774,6 @@ async function removeTorrentFromList(hash, server) {
   }
 }
 
-async function playTorrentFromList(hash, server) {
-  if (!hash || typeof hash !== "string") return;
-  if (playlistBusyKey) return;
-  const servers = getServers();
-  let base = server ? lib.normalizeServerUrl(server) : servers[0];
-  if (servers.indexOf(base) < 0) base = servers[0];
-  const busyKey = base + "|" + hash;
-  if (listBusyKey || inFlight) return;
-  listBusyKey = busyKey;
-  if (uiMode === "list") uiPost("show-list", listPayload());
-  try {
-    const status = await getTorrentStatus(base, hash);
-    if (!status.hash) throw userError("Торрент не найден в TorrServer (" + base + ").");
-    const picked = lib.pickMediaFile(status.fileStats);
-    if (!picked) {
-      throw userError(
-        "В торренте «" + (status.name || status.title || hash) + "» не найдено видео- или аудиофайлов.",
-      );
-    }
-    const chosen = await resolveChosenFile(picked, status);
-    const playUrl = lib.buildPlayUrl(base, status.hash, chosen.id);
-    const playlistPlan = (!boolPref("ask_on_multiple", false) && picked.mediaFiles.length > 1)
-      ? lib.buildPlaylistEntries(base, status.hash, picked.mediaFiles, chosen.id)
-      : null;
-    listBusyKey = "";
-    if (uiMode === "list") {
-      uiMode = null;
-      try {
-        standaloneWindow.close();
-      } catch (_) {
-        // ignore
-      }
-    }
-    await createPlayerForUrl(playUrl, playlistPlan);
-  } catch (error) {
-    listBusyKey = "";
-    if (uiMode === "list") {
-      const payload = listPayload();
-      payload.error = getErrorMessage(error);
-      uiPost("show-list", payload);
-    } else {
-      await showErrorDialog(getErrorMessage(error));
-    }
-  }
-}
-
 /* ------------------------------------------------------------------ */
 /* Меню и действия                                                     */
 /* ------------------------------------------------------------------ */
@@ -1849,6 +1840,8 @@ function lifecyclePlayerRegistered(playerID) {
     autoOpenedAt = 0;
     if (uiMode === "list") {
       uiMode = null;
+      stopGeometryPolling();
+      stopEventSubscriptions();
       try {
         standaloneWindow.close();
       } catch (_) {
@@ -2012,7 +2005,12 @@ async function registerTorrentFileHandler() {
         "var deadline=Date.now()+60000;" +
         "while(!done&&Date.now()<deadline){if(curPath()===appPath){done=true;break;}$.NSRunLoop.currentRunLoop.runModeBeforeDate($.NSDefaultRunLoopMode,$.NSDate.dateWithTimeIntervalSinceNow(0.1));}" +
         "JSON.stringify({status:curPath()===appPath?\"set\":(done?\"failed\":\"timeout\"),app:appPath,error:errStr});}";
-      const res = await utils.exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", script]);
+      let res = null;
+      try {
+        res = await utils.exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", script]);
+      } finally {
+        try { if (typeof file.delete === "function") file.delete("@tmp/torrserver-handler-probe.torrent"); } catch (_) { /* ignore */ }
+      }
       if (!res || res.status !== 0) {
         const msg = String((res && res.stderr) || "osascript error").slice(0, 200);
         logError("torrent handler: " + msg);
@@ -2046,8 +2044,10 @@ async function ensureTorrentFileHandler() {
     if (preferences.get(TORRENT_HANDLER_PREF)) return;
   } catch (_) { /* ignore */ }
   const data = await registerTorrentFileHandler();
-  if (data && (data.status === "already" || data.status === "set")) {
+  if (data && data.status) {
     try {
+      // Запоминаем и неуспешную попытку (failed/timeout), чтобы не показывать системный
+      // запрос при каждом запуске; ручная кнопка «Назначить для .torrent» работает всегда.
       preferences.set(TORRENT_HANDLER_PREF, String(data.status));
       if (typeof preferences.sync === "function") preferences.sync();
     } catch (error) {
@@ -2101,7 +2101,6 @@ function checkTorrentHandlerRequest() {
 }
 
 
-const CLEANUP_WATCHER_VERSION = "1";
 let cleanupSetupStarted = false;
 
 function shellQuote(text) {
@@ -2155,12 +2154,23 @@ function buildWatcherScript(paths) {
   return "#!/bin/sh\n" +
     "# Транзиентный наблюдатель на время работы IINA: при удалении плагина из интерфейса IINA\n" +
     "# (каталог плагина удаляется без вызова JS) очищает настройки .torrent и завершается.\n" +
+    "# Один watcher на PID IINA (lock-каталог), пауза 8 с защищает от ложного срабатывания при обновлении.\n" +
     "IINA_PID=\"$1\"\n" +
     "PLUGIN_DIR=" + shellQuote(paths.pluginDir) + "\n" +
+    "DATA_DIR=" + shellQuote(paths.dataDir) + "\n" +
     "CLEANUP=" + shellQuote(paths.cleanupScript) + "\n" +
+    "LOCK=\"$DATA_DIR/cleanup-watcher-$IINA_PID.lock\"\n" +
+    "if ! /bin/mkdir \"$LOCK\" 2>/dev/null; then\n" +
+    "  old=$(/bin/cat \"$LOCK/pid\" 2>/dev/null || true)\n" +
+    "  if [ -n \"$old\" ] && /bin/kill -0 \"$old\" 2>/dev/null; then exit 0; fi\n" +
+    "  /bin/rm -rf \"$LOCK\"\n" +
+    "  /bin/mkdir \"$LOCK\" 2>/dev/null || exit 0\n" +
+    "fi\n" +
+    "echo $$ > \"$LOCK/pid\"\n" +
+    "trap '/bin/rm -rf \"$LOCK\"' EXIT\n" +
     "while /bin/kill -0 \"$IINA_PID\" 2>/dev/null; do\n" +
     "  if [ ! -d \"$PLUGIN_DIR\" ]; then\n" +
-    "    /bin/sleep 3\n" +
+    "    /bin/sleep 8\n" +
     "    if [ ! -d \"$PLUGIN_DIR\" ]; then\n" +
     "      /bin/sh \"$CLEANUP\" >/dev/null 2>&1\n" +
     "      exit 0\n" +

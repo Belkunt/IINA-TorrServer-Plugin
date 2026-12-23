@@ -63,7 +63,7 @@
     Если macOS запросит подтверждение смены обработчика — нажмите «Использовать IINA».</p>
 
   <h3>Окно IINA to TorrServer Plugin by AiCoding</h3>
-  <p>В меню «Плагины → TorrServer» один пункт — <b>Открыть IINA to TorrServer Plugin by AiCoding…</b>. Он открывает единое окно
+  <p>В меню «Плагины → IINA to TorrServer Plugin by AiCoding» один пункт — <b>Открыть IINA to TorrServer Plugin by AiCoding…</b>. Он открывает единое окно
     (доступно сразу при старте IINA, даже без открытого окна плеера):</p>
   <ul>
     <li>плашки серверов: адрес и версия TorrServer (или «недоступен») для каждого сервера списка;</li>
@@ -122,8 +122,6 @@
   <h3>Если TorrServer недоступен</h3>
   <p>Проверьте службу: <code>launchctl list | grep torrserver</code> и <code>curl http://localhost:8090/echo</code>.
     Адрес сервера меняется в окне TorrServer (кнопка «Настройки») или в настройках плагина.</p>
+<p><b>Примечание (IINA 1.5.1):</b> кнопка «Перезагрузить все плагины» может падать из-за плагина OpenSubtitles (io.iina.opensub — ошибка в IINA при reload: sidebar.loadFile старого instance). Для применения обновлений плагина перезапускайте IINA; при необходимости отключите OpenSubtitles.</p>
 </body>
-
 </html>
-
-**Примечание (IINA 1.5.1):** кнопка «Перезагрузить все плагины» может падать из-за плагина OpenSubtitles (io.iina.opensub — ошибка в IINA при reload: sidebar.loadFile старого instance). Для применения обновлений плагина TorrServer перезапускайте IINA; при необходимости отключите OpenSubtitles.

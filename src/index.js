@@ -12,11 +12,12 @@ const { core, event, file, global: iinaGlobal, mpv, playlist, preferences, stand
 const lib = require("./core.js");
 
 const PLUGIN = "torrserver";
-const PLUGIN_DISPLAY_NAME = "IINA to TorrServer Plugin by AiCoding";
+const PLUGIN_DISPLAY_NAME = lib.PLUGIN_DISPLAY_NAME;
 const ATTEMPT_WINDOW_MS = 30000;
 const STREAM_LOAD_TIMEOUT_MS = 25000;
 
 let inFlight = false;
+let inFlightPromise = null;
 let lastAttempt = { source: "", at: 0, ok: false };
 // Ожидание фактического старта воспроизведения (событие iina.file-loaded).
 let pendingPlay = null;
@@ -55,12 +56,6 @@ function osd(text) {
   } catch (_) {
     // окно ещё не готово — не критично
   }
-}
-
-function sleep(ms) {
-  return new Promise(function (resolve) {
-    setTimeout(resolve, ms);
-  });
 }
 
 function userError(message) {
@@ -232,14 +227,6 @@ async function uploadTorrentFile(base, path, saveToDb) {
   }
 }
 
-async function getTorrentStatus(base, hash) {
-  const res = await curlRun(lib.buildTorrentsArgs(base, { action: "get", hash: hash }));
-  if (!res || res.status !== 0) throw userError(describeCurlError(base, res));
-  const status = lib.parseTorrentStatus(res.stdout);
-  if (!status.hash) status.hash = hash;
-  return status;
-}
-
 /* ------------------------------------------------------------------ */
 /* Выбор файла и подготовка воспроизведения                            */
 /* ------------------------------------------------------------------ */
@@ -282,11 +269,12 @@ async function resolveChosenFile(picked, status) {
  */
 async function buildPlaybackTarget(parsed) {
   const base = getServerUrl();
-  uiProgress("Проверка TorrServer…", base);
+  const safeBase = lib.redactUrl(base);
+  uiProgress("Проверка TorrServer…", safeBase);
   const version = await fetchServerVersion(base);
   if (!version) {
     throw userError(
-      "TorrServer недоступен по адресу " + base + ".\n\n" +
+      "TorrServer недоступен по адресу " + safeBase + ".\n\n" +
         "Проверьте, что сервис запущен (launchctl list | grep torrserver), " +
         "и адрес сервера в настройках плагина TorrServer.",
     );
@@ -353,7 +341,7 @@ function takePendingPlaylistPlan(source) {
     const startPos = Number(data && data.startPosition);
     const hasStart = isFinite(startPos) && startPos > 0;
     if (!data || !data.url || (!data.plan && !hasStart) || stale) {
-      if (stale || !data) { try { file.delete(rel); } catch (_) {} }
+      try { file.delete(rel); } catch (_) {}
       continue;
     }
     if (String(data.url) === String(source)) {
@@ -472,15 +460,18 @@ function beginPlaybackSession(urlArg) {
   if (currentPlayback) finishPlaybackSession();
   let sess = null;
   if (preparedPlayback) {
-    if (!url || preparedPlayback.url === url) {
-      sess = preparedPlayback;
-    } else {
+    let matches = true;
+    if (url && preparedPlayback.url !== url) {
       const p1 = lib.parseStreamSource(preparedPlayback.url);
       const p2 = lib.parseStreamSource(url);
-      if (p1 && p2 && p1.server === p2.server && p1.hash === p2.hash && p1.fileId === p2.fileId) {
-        sess = preparedPlayback;
+      if (p2) {
+        // Событие file-loaded с другим потоковым URL — используем его, только если это тот же поток.
+        matches = !!(p1 && p1.server === p2.server && p1.hash === p2.hash && p1.fileId === p2.fileId);
       }
+      // Не-потоковый URL (исходный .torrent или локальный путь после подмены stream-open-filename)
+      // относится к подготовленному потоку — preparedPlayback сохраняем.
     }
+    if (matches) sess = preparedPlayback;
   }
   preparedPlayback = null;
   if (!sess && url) {
@@ -729,12 +720,19 @@ async function showErrorDialog(message) {
 async function tryHandle(source, mode) {
   const parsed = lib.parseTorrentSource(source);
   if (!parsed) return false;
-  if (inFlight) return false;
-  if (lastAttempt.source === source && Date.now() - lastAttempt.at < ATTEMPT_WINDOW_MS) {
+  // Если предыдущая загрузка ещё выполняется — дожидаемся её, чтобы не потерять
+  // новый .torrent и не дать mpv открыть его как медиафайл.
+  if (inFlightPromise) {
+    try { await inFlightPromise; } catch (_) { /* ignore */ }
+  }
+  if (lastAttempt.source === source && !lastAttempt.ok && Date.now() - lastAttempt.at < ATTEMPT_WINDOW_MS) {
     return false;
   }
 
   inFlight = true;
+  let flightResolve = null;
+  const flightPromise = new Promise(function (resolve) { flightResolve = resolve; });
+  inFlightPromise = flightPromise;
   try {
     log("handling file: " + source);
     const label = lib.basename(parsed.path);
@@ -776,6 +774,8 @@ async function tryHandle(source, mode) {
     return false;
   } finally {
     inFlight = false;
+    if (inFlightPromise === flightPromise) inFlightPromise = null;
+    if (flightResolve) flightResolve();
   }
 }
 
@@ -790,10 +790,11 @@ function currentSource() {
 function setupHooks() {
   mpv.addHook("on_load", 50, async function (next) {
     try {
-      // Сначала переходим в main-поток: нельзя вызывать UI API (standaloneWindow) из
+      // Источник захватываем до yield: за время ожидания main-потока он может смениться.
+      const source = currentSource();
+      // Переходим в main-поток: нельзя вызывать UI API (standaloneWindow) из
       // фонового потока mpv-хука, удерживая JSC lock (deadlock с main-потоком).
       await yieldToMain();
-      const source = currentSource();
       clearEndSessionTimer();
       if (lib.parseTorrentSource(source)) {
         if (currentPlayback) finishPlaybackSession();
@@ -840,8 +841,8 @@ function setupHooks() {
 
   mpv.addHook("on_load_fail", 50, async function (next) {
     try {
-      await yieldToMain();
       const source = currentSource();
+      await yieldToMain();
       if (lib.parseTorrentSource(source)) {
         await tryHandle(source, "loadfile");
       }
@@ -878,11 +879,9 @@ function setupHooks() {
   safeEventOn("iina.window-will-close", function () {
     finishPlaybackSession();
     if (pendingPlay) finishPendingPlayback(false);
-    // «Загружать при запуске IINA»: сообщаем global-входу о закрытии окна плеера,
-    // чтобы после просмотра открыть окно TorrServer.
-    if (boolPref("open_on_start", false)) {
-      emitLifecycleEvent("player-window-closed");
-    }
+    // Всегда сообщаем global-входу о закрытии окна плеера (учёт activePlayers и
+    // опция open_on_start проверяются на стороне global-входа).
+    emitLifecycleEvent("player-window-closed");
   });
 }
 
