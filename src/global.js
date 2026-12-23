@@ -17,6 +17,8 @@ const STARTUP_OPEN_DELAY_MS = 1000;
 const REOPEN_DELAY_MS = 500;
 const DEFAULT_WINDOW_SIZE = { width: 820, height: 580 };
 const TORRENT_HANDLER_PREF = "torrent_handler_registered";
+const TORRENT_HANDLER_REQUEST_PREF = "torrent_handler_request";
+const TORRENT_HANDLER_RESULT_PREF = "torrent_handler_result";
 const WINDOW_SIZE_SAVE_DELAY_MS = 400;
 
 let uiInitialized = false;
@@ -228,6 +230,12 @@ function ensureUi() {
     });
     standaloneWindow.onMessage("ui-save-settings", function (payload) {
       saveSettingsFromUi(payload);
+    });
+    standaloneWindow.onMessage("ui-register-torrent-handler", function (payload) {
+      const requestId = String((payload && payload.id) || ("ui-" + Date.now()));
+      void handleManualTorrentHandlerRequest(requestId).then(function (result) {
+        uiPost("torrent-handler-result", result || { requestId: requestId, status: "failed", app: "", error: "" });
+      });
     });
     standaloneWindow.onMessage("ui-remove", function (payload) {
       void removeTorrentFromList(payload && payload.hash, payload && payload.server);
@@ -1593,6 +1601,7 @@ function handleLifecycleEvent(evt) {
 }
 
 function pollLifecycleEvents() {
+  checkTorrentHandlerRequest();
   if (typeof file === "undefined" || !file || typeof file.list !== "function") return;
   let items = [];
   try {
@@ -1671,68 +1680,134 @@ const TORRENT_TYPE_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `;
 
-/**
- * Автоматическая регистрация IINA обработчиком .torrent в системе (при установке/первом запуске плагина).
- * Создаёт в @data минимальный bundle только с объявлением UTI org.bittorrent.torrent (не обработчик
- * и не отдельное приложение), регистрирует его в LaunchServices и назначает IINA обработчиком .torrent.
+/** Регистрация IINA обработчиком .torrent (UTI org.bittorrent.torrent).
+ * Создаёт в @data минимальный bundle только с объявлением UTI (не обработчик и не отдельное
+ * приложение), регистрирует его в LaunchServices и назначает IINA обработчиком .torrent.
+ * Возвращает { status: "set"|"already"|"failed"|"timeout", app, error }.
  */
+let torrentHandlerRegistrationPromise = null;
+async function registerTorrentFileHandler() {
+  if (torrentHandlerRegistrationPromise) return torrentHandlerRegistrationPromise;
+  torrentHandlerRegistrationPromise = (async function () {
+    if (typeof file === "undefined" || !file || typeof file.write !== "function" ||
+        typeof utils === "undefined" || !utils || typeof utils.exec !== "function" ||
+        typeof utils.resolvePath !== "function") {
+      return { status: "failed", app: "", error: "API плагина недоступны" };
+    }
+    try {
+      const bundleAbs = utils.resolvePath("@data/TorrentType.app");
+      if (!bundleAbs) return { status: "failed", app: "", error: "не удалось определить путь @data" };
+      const macosAbs = bundleAbs + "/Contents/MacOS";
+      await utils.exec("/bin/mkdir", ["-p", macosAbs]);
+      file.write("@data/TorrentType.app/Contents/Info.plist", TORRENT_TYPE_PLIST);
+      file.write("@data/TorrentType.app/Contents/MacOS/TorrentType", "#!/bin/sh\nexit 0\n");
+      await utils.exec("/bin/chmod", ["755", macosAbs + "/TorrentType"]);
+      await utils.exec(
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+        ["-f", bundleAbs]
+      );
+      file.write("@tmp/torrserver-handler-probe.torrent", "");
+      const probeAbs = utils.resolvePath("@tmp/torrserver-handler-probe.torrent");
+      if (!probeAbs) return { status: "failed", app: "", error: "не удалось создать файл-пробу" };
+      const script = "/*torrentHandler*/ObjC.import(\"AppKit\");" +
+        "var ws=$.NSWorkspace.sharedWorkspace;" +
+        "var appURL=ws.URLForApplicationWithBundleIdentifier(\"com.colliderli.iina\");" +
+        "if(!appURL||appURL.isNil()){appURL=$.NSURL.fileURLWithPath(\"/Applications/IINA.app\");}" +
+        "var fileURL=$.NSURL.fileURLWithPath(" + JSON.stringify(probeAbs) + ");" +
+        "var appPath=ObjC.unwrap(appURL.path);" +
+        "function curPath(){var c=ws.URLForApplicationToOpenURL(fileURL);if(!c||c.isNil())return \"\";try{return ObjC.unwrap(c.path);}catch(e){return \"\";}}" +
+        "if(curPath()===appPath){JSON.stringify({status:\"already\",app:appPath});}" +
+        "else{var done=false;var errStr=\"\";" +
+        "ws.setDefaultApplicationAtURLToOpenContentTypeOfFileAtURLCompletionHandler(appURL,fileURL,function(err){done=true;if(err){try{errStr=String(err.localizedDescription);}catch(e){}}});" +
+        "var deadline=Date.now()+60000;" +
+        "while(!done&&Date.now()<deadline){if(curPath()===appPath){done=true;break;}$.NSRunLoop.currentRunLoop.runModeBeforeDate($.NSDefaultRunLoopMode,$.NSDate.dateWithTimeIntervalSinceNow(0.1));}" +
+        "JSON.stringify({status:curPath()===appPath?\"set\":(done?\"failed\":\"timeout\"),app:appPath,error:errStr});}";
+      const res = await utils.exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", script]);
+      if (!res || res.status !== 0) {
+        const msg = String((res && res.stderr) || "osascript error").slice(0, 200);
+        logError("torrent handler: " + msg);
+        return { status: "failed", app: "", error: msg };
+      }
+      let data = null;
+      try { data = JSON.parse(String(res.stdout || "").trim()); } catch (_) { data = null; }
+      if (!data) {
+        logError("torrent handler: неожиданный ответ");
+        return { status: "failed", app: "", error: "неожиданный ответ osascript" };
+      }
+      log("torrent handler: " + data.status + " (" + (data.app || "") + ")");
+      return data;
+    } catch (error) {
+      const msg = getErrorMessage(error);
+      logError("torrent handler: " + msg);
+      return { status: "failed", app: "", error: msg };
+    }
+  })();
+  try {
+    return await torrentHandlerRegistrationPromise;
+  } finally {
+    torrentHandlerRegistrationPromise = null;
+  }
+}
+
 async function ensureTorrentFileHandler() {
   if (torrentHandlerCheckStarted) return;
   torrentHandlerCheckStarted = true;
   try {
     if (preferences.get(TORRENT_HANDLER_PREF)) return;
   } catch (_) { /* ignore */ }
-  if (typeof file === "undefined" || !file || typeof file.write !== "function" ||
-      typeof utils === "undefined" || !utils || typeof utils.exec !== "function" ||
-      typeof utils.resolvePath !== "function") return;
-  try {
-    const bundleAbs = utils.resolvePath("@data/TorrentType.app");
-    if (!bundleAbs) return;
-    const macosAbs = bundleAbs + "/Contents/MacOS";
-    await utils.exec("/bin/mkdir", ["-p", macosAbs]);
-    file.write("@data/TorrentType.app/Contents/Info.plist", TORRENT_TYPE_PLIST);
-    file.write("@data/TorrentType.app/Contents/MacOS/TorrentType", "#!/bin/sh\nexit 0\n");
-    await utils.exec("/bin/chmod", ["755", macosAbs + "/TorrentType"]);
-    await utils.exec(
-      "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-      ["-f", bundleAbs]
-    );
-    file.write("@tmp/torrserver-handler-probe.torrent", "");
-    const probeAbs = utils.resolvePath("@tmp/torrserver-handler-probe.torrent");
-    if (!probeAbs) return;
-    const script = "/*torrentHandler*/ObjC.import(\"AppKit\");" +
-      "var ws=$.NSWorkspace.sharedWorkspace;" +
-      "var appURL=ws.URLForApplicationWithBundleIdentifier(\"com.colliderli.iina\");" +
-      "if(!appURL||appURL.isNil()){appURL=$.NSURL.fileURLWithPath(\"/Applications/IINA.app\");}" +
-      "var fileURL=$.NSURL.fileURLWithPath(" + JSON.stringify(probeAbs) + ");" +
-      "var appPath=ObjC.unwrap(appURL.path);" +
-      "function curPath(){var c=ws.URLForApplicationToOpenURL(fileURL);if(!c||c.isNil())return \"\";try{return ObjC.unwrap(c.path);}catch(e){return \"\";}}" +
-      "if(curPath()===appPath){JSON.stringify({status:\"already\",app:appPath});}" +
-      "else{var done=false;var errStr=\"\";" +
-      "ws.setDefaultApplicationAtURLToOpenContentTypeOfFileAtURLCompletionHandler(appURL,fileURL,function(err){done=true;if(err){try{errStr=String(err.localizedDescription);}catch(e){}}});" +
-      "var deadline=Date.now()+60000;" +
-      "while(!done&&Date.now()<deadline){if(curPath()===appPath){done=true;break;}$.NSRunLoop.currentRunLoop.runModeBeforeDate($.NSDefaultRunLoopMode,$.NSDate.dateWithTimeIntervalSinceNow(0.1));}" +
-      "JSON.stringify({status:curPath()===appPath?\"set\":(done?\"failed\":\"timeout\"),app:appPath,error:errStr});}";
-    const res = await utils.exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", script]);
-    if (!res || res.status !== 0) {
-      logError("torrent handler: " + String((res && res.stderr) || "osascript error").slice(0, 200));
-      return;
+  const data = await registerTorrentFileHandler();
+  if (data && (data.status === "already" || data.status === "set")) {
+    try {
+      preferences.set(TORRENT_HANDLER_PREF, String(data.status));
+      if (typeof preferences.sync === "function") preferences.sync();
+    } catch (error) {
+      logError("torrent handler prefs: " + getErrorMessage(error));
     }
-    let data = null;
-    try { data = JSON.parse(String(res.stdout || "").trim()); } catch (_) { data = null; }
-    if (!data) { logError("torrent handler: неожиданный ответ"); return; }
-    log("torrent handler: " + data.status + " (" + (data.app || "") + ")");
-    if (data.status === "already" || data.status === "set") {
-      try {
-        preferences.set(TORRENT_HANDLER_PREF, String(data.status));
-        if (typeof preferences.sync === "function") preferences.sync();
-      } catch (error) {
-        logError("torrent handler prefs: " + getErrorMessage(error));
-      }
-    }
-  } catch (error) {
-    logError("torrent handler: " + getErrorMessage(error));
   }
+}
+
+let torrentHandlerRequestSeen = "";
+try {
+  const existingReq = preferences.get(TORRENT_HANDLER_REQUEST_PREF);
+  torrentHandlerRequestSeen = existingReq == null ? "" : String(existingReq);
+} catch (_) { /* ignore */ }
+
+async function handleManualTorrentHandlerRequest(requestId) {
+  const id = String(requestId || "").trim();
+  if (!id) return { status: "failed", app: "", error: "пустой идентификатор запроса" };
+  let data;
+  try {
+    data = await registerTorrentFileHandler();
+  } catch (error) {
+    data = { status: "failed", app: "", error: getErrorMessage(error) };
+  }
+  const status = (data && data.status) || "failed";
+  const app = String((data && data.app) || "");
+  const errorText = String((data && data.error) || "").replace(/\|/g, " ").slice(0, 300);
+  if (status === "already" || status === "set") {
+    try { preferences.set(TORRENT_HANDLER_PREF, status); } catch (_) { /* ignore */ }
+  }
+  try {
+    preferences.set(TORRENT_HANDLER_RESULT_PREF, id + "|" + status + "|" + app + "|" + errorText);
+    if (typeof preferences.sync === "function") preferences.sync();
+  } catch (error) {
+    logError("torrent handler result prefs: " + getErrorMessage(error));
+  }
+  return { requestId: id, status: status, app: app, error: errorText };
+}
+
+function checkTorrentHandlerRequest() {
+  let requestId = "";
+  try {
+    const value = preferences.get(TORRENT_HANDLER_REQUEST_PREF);
+    requestId = value == null ? "" : String(value).trim();
+  } catch (_) {
+    return;
+  }
+  if (!requestId || requestId === torrentHandlerRequestSeen) return;
+  torrentHandlerRequestSeen = requestId;
+  log("torrent handler: manual request " + requestId);
+  void handleManualTorrentHandlerRequest(requestId);
 }
 
 

@@ -39,8 +39,27 @@
       margin-bottom: 12px;
     }
 
+    button {
+      font: inherit;
+      padding: 4px 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(0, 0, 0, 0.2);
+      background: #fff;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
     .pref-help {
       margin-top: 2px;
+    }
+
+    .torrent-handler-status {
+      margin-top: 6px;
+      min-height: 16px;
     }
 
     textarea {
@@ -99,6 +118,14 @@
     </p>
   </div>
 
+
+  <div class="pref-section">
+    <button id="btn-register-torrent" type="button">Назначить для .torrent</button>
+    <p class="small secondary pref-help torrent-handler-status" id="register-torrent-status">
+      Назначает IINA приложением по умолчанию для файлов .torrent (UTI org.bittorrent.torrent).
+    </p>
+  </div>
+
   <script>
     (function () {
       var ta = document.getElementById("servers-input");
@@ -123,6 +150,62 @@
       }
       ta.addEventListener("change", saveServers);
       ta.addEventListener("blur", saveServers);
+
+      var registerBtn = document.getElementById("btn-register-torrent");
+      var registerStatus = document.getElementById("register-torrent-status");
+      if (registerBtn && registerStatus && window.iina && window.iina.preferences) {
+        var regPrefs = window.iina.preferences;
+        var registerTimer = null;
+        registerBtn.addEventListener("click", function () {
+          if (registerBtn.disabled) return;
+          var requestId = String(Date.now()) + "-" + String(Math.floor(Math.random() * 1000000));
+          var started = Date.now();
+          registerBtn.disabled = true;
+          registerStatus.textContent = "Регистрация IINA обработчиком .torrent…";
+          try {
+            regPrefs.set("torrent_handler_request", requestId);
+          } catch (e) {
+            registerBtn.disabled = false;
+            registerStatus.textContent = "Не удалось передать запрос регистрации.";
+            return;
+          }
+          if (registerTimer) clearInterval(registerTimer);
+          registerTimer = setInterval(function () {
+            if (Date.now() - started > 15000) {
+              clearInterval(registerTimer);
+              registerTimer = null;
+              registerBtn.disabled = false;
+              registerStatus.textContent = "Регистрация не завершена. Проверьте IINA → Настройки → Плагины.";
+              return;
+            }
+            try {
+              regPrefs.get("torrent_handler_result", function (value) {
+                var text = String(value == null ? "" : value);
+                var prefix = requestId + "|";
+                if (text.indexOf(prefix) !== 0) return;
+                if (registerTimer) {
+                  clearInterval(registerTimer);
+                  registerTimer = null;
+                }
+                registerBtn.disabled = false;
+                var parts = text.slice(prefix.length).split("|");
+                var status = parts[0] || "failed";
+                var appPath = parts[1] || "/Applications/IINA.app";
+                var err = parts.slice(2).join("|");
+                if (status === "set") {
+                  registerStatus.textContent = "Готово: IINA назначена обработчиком .torrent (" + appPath + ").";
+                } else if (status === "already") {
+                  registerStatus.textContent = "IINA уже назначена обработчиком .torrent (" + appPath + ").";
+                } else if (status === "timeout") {
+                  registerStatus.textContent = "Ожидается подтверждение macOS. Подтвердите смену обработчика и повторите при необходимости.";
+                } else {
+                  registerStatus.textContent = "Не удалось назначить обработчик .torrent" + (err ? ": " + err : ".");
+                }
+              });
+            } catch (e) { /* ignore */ }
+          }, 400);
+        });
+      }
     })();
   </script>
 </body>
