@@ -1,0 +1,32 @@
+{
+  "name": "TorrServer",
+  "identifier": "com.oleg.iina-torrserver",
+  "version": "1.0.0",
+  "ghVersion": 1,
+  "description": "Загружает .torrent в TorrServer и открывает онлайн-просмотр в IINA. Поддержка нескольких серверов TorrServer (общий список торрентов со всех серверов), единое окно TorrServer из меню «Плагины → TorrServer → Открыть TorrServer…», окно прогресса, опция «Загружать при запуске IINA». Работает при открытии .torrent из Finder и перетаскивании в IINA.",
+  "author": {
+    "name": "Oleg"
+  },
+  "ghRepo": "Belkunt/IINA-TorrServer-Plugin",
+  "entry": "src/index.js",
+  "globalEntry": "src/global.js",
+  "preferencesPage": "pref.html",
+  "helpPage": "help.html",
+  "permissions": [
+    "show-osd",
+    "show-alert",
+    "file-system",
+    "network-request"
+  ],
+  "allowedDomains": [
+    "*"
+  ],
+  "preferenceDefaults": {
+    "servers": "http://localhost:8090",
+    "server_url": "http://localhost:8090",
+    "save_to_db": true,
+    "ask_on_multiple": false,
+    "open_on_start": false,
+    "window_size": ""
+  }
+}

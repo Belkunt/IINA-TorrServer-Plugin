@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build .iinaplgz
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c "import json; print(json.load(open('Info.json'))['version'])")"
+          ASSET="com.oleg.iina-torrserver-${VERSION}.iinaplgz"
+          rm -f "$ASSET"
+          zip -qr "$ASSET" Info.json src pref.html help.html README.md LICENSE -x '*.DS_Store' -x '*.map'
+          unzip -l "$ASSET"
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$ASSET" \
+              --title "TorrServer для IINA ${GITHUB_REF_NAME}" \
+              --notes-file CHANGELOG.md \
+              --latest
+          fi
