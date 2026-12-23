@@ -276,9 +276,6 @@ function formatBytes(bytes) {
   return v.toFixed(digits) + " " + units[i];
 }
 
-function formatFileChoiceLabel(file) {
-  return String(file.path) + " (" + formatBytes(file.length) + ")";
-}
 
 function curlQuoteFileArg(path) {
   const escaped = String(path).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
@@ -590,28 +587,6 @@ function filterTorrents(torrents, query, server) {
     }
     return true;
   });
-}
-
-function escapeAppleScriptString(s) {
-  // Управляющие символы (в т.ч. переводы строк) заменяем пробелами: строка остаётся
-  // однострочной литеральной строкой AppleScript; кавычки и слеши экранируем.
-  return String(s == null ? "" : s)
-    .replace(/[\u0000-\u001F\u007F]+/g, " ")
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"');
-}
-
-function buildChooseScript(promptText, items) {
-  const list = "{" + items.map(function (item) {
-    return '"' + escapeAppleScriptString(item) + '"';
-  }).join(", ") + "}";
-  return [
-    "set theItems to " + list,
-    'set theChoice to choose from list theItems with title "IINA to TorrServer Plugin by AiCoding" with prompt "' +
-      escapeAppleScriptString(promptText) + '" default items {item 1 of theItems}',
-    'if theChoice is false then return "__TORRSERVER_CANCEL__"',
-    "return item 1 of theChoice",
-  ].join("\n");
 }
 
 function parseStreamSource(url) {
@@ -1016,7 +991,6 @@ module.exports = {
   buildPlaylistEntries: buildPlaylistEntries,
   playlistTitleFromUrl: playlistTitleFromUrl,
   formatBytes: formatBytes,
-  formatFileChoiceLabel: formatFileChoiceLabel,
   curlQuoteFileArg: curlQuoteFileArg,
   buildEchoArgs: buildEchoArgs,
   buildUploadArgs: buildUploadArgs,
@@ -1049,8 +1023,6 @@ module.exports = {
   parseWindowSize: parseWindowSize,
   formatWindowSize: formatWindowSize,
   centerWindowPosition: centerWindowPosition,
-  escapeAppleScriptString: escapeAppleScriptString,
-  buildChooseScript: buildChooseScript,
   parseTorrServerVersion: parseTorrServerVersion,
   compareTorrServerVersions: compareTorrServerVersions,
   isTorrServerUpdateAvailable: isTorrServerUpdateAvailable,

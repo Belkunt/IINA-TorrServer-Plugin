@@ -231,38 +231,6 @@ async function uploadTorrentFile(base, path, saveToDb) {
 /* Выбор файла и подготовка воспроизведения                            */
 /* ------------------------------------------------------------------ */
 
-async function chooseFromList(promptText, items) {
-  const script = lib.buildChooseScript(promptText, items);
-  try {
-    const res = await utils.exec("/usr/bin/osascript", ["-e", script]);
-    if (!res || res.status !== 0) return undefined;
-    const out = String(res.stdout || "").trim();
-    if (!out || out.indexOf("__TORRSERVER_CANCEL__") >= 0) return undefined;
-    const idx = items.indexOf(out);
-    return idx >= 0 ? items[idx] : out;
-  } catch (_) {
-    return undefined;
-  }
-}
-
-async function resolveChosenFile(picked, status) {
-  let chosen = picked.file;
-  const mediaChoices = picked.mediaFiles.slice().sort(function (a, b) {
-    return String(a.path).localeCompare(String(b.path));
-  });
-  if (boolPref("ask_on_multiple", false) && mediaChoices.length > 1) {
-    const labels = mediaChoices.map(function (f) { return lib.formatFileChoiceLabel(f); });
-    const choice = await chooseFromList(
-      "Выберите файл торрента «" + (status.name || status.title || "") + "»:",
-      labels,
-    );
-    if (!choice) throw userError("Выбор файла отменён.");
-    const idx = labels.indexOf(choice);
-    if (idx >= 0) chosen = mediaChoices[idx];
-  }
-  return chosen;
-}
-
 /**
  * Загружает торрент в TorrServer и формирует параметры воспроизведения.
  * Бросает ошибку с userMessage при проблемах.
@@ -294,14 +262,12 @@ async function buildPlaybackTarget(parsed) {
       "В торренте «" + (status.name || status.title || "без названия") + "» не найдено видео- или аудиофайлов.",
     );
   }
-  uiProgress("Выбор файла для просмотра…", lib.basename(picked.file.path));
-  const chosen = await resolveChosenFile(picked, status);
+  const chosen = picked.file;
 
   const playUrl = lib.buildPlayUrl(base, status.hash, chosen.id);
   const title = lib.buildStreamTitle(status.name || status.title, chosen.path);
-  // Если «Спрашивать файл при нескольких видео» выключено — все медиафайлы торрента
-  // добавляются в плейлист IINA в порядке торрента.
-  const playlistPlan = (!boolPref("ask_on_multiple", false) && picked.mediaFiles.length > 1)
+  // Все медиафайлы торрента добавляются в плейлист IINA в порядке торрента; выбор файла — в окне плагина.
+  const playlistPlan = picked.mediaFiles.length > 1
     ? lib.buildPlaylistEntries(base, status.hash, picked.mediaFiles, chosen.id)
     : null;
   return { playUrl: playUrl, title: title, file: chosen, status: status, playlistPlan: playlistPlan };

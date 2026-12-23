@@ -777,7 +777,6 @@
       <textarea id="input-servers" rows="3" placeholder="http://localhost:8090" spellcheck="false" autocomplete="off"></textarea>
       <div class="sub">Первый в списке — основной: на него загружаются новые .torrent и открывается «Веб-интерфейс».</div>
       <label class="check"><input type="checkbox" id="chk-save-db" /> Сохранять торренты в базе TorrServer (save)</label>
-      <label class="check"><input type="checkbox" id="chk-ask-multiple" /> Спрашивать файл при нескольких видео</label>
       <label class="check"><input type="checkbox" id="chk-open-on-start" /> Загружать при запуске IINA</label>
       <div class="sub" style="margin-top: -4px">Открывать окно TorrServer при запуске IINA и при закрытии окна плеера после просмотра.</div>
       <div class="settings-actions">
@@ -837,7 +836,6 @@
       var searchInput = document.getElementById("search-input");
       var serverFilter = document.getElementById("server-filter");
       var chkSaveDb = document.getElementById("chk-save-db");
-      var chkAskMultiple = document.getElementById("chk-ask-multiple");
       var chkOpenOnStart = document.getElementById("chk-open-on-start");
       var registerTorrentBtn = document.getElementById("btn-register-torrent");
       var registerTorrentStatus = document.getElementById("register-torrent-status");
@@ -999,7 +997,6 @@
         currentSettings = settings;
         inputServers.value = settings.servers || "";
         chkSaveDb.checked = !!settings.save_to_db;
-        chkAskMultiple.checked = !!settings.ask_on_multiple;
         chkOpenOnStart.checked = !!settings.open_on_start;
       }
 
@@ -1544,7 +1541,6 @@
         var payload = {
           servers: inputServers.value,
           save_to_db: !!chkSaveDb.checked,
-          ask_on_multiple: !!chkAskMultiple.checked,
           open_on_start: !!chkOpenOnStart.checked,
         };
         setSettingsOpen(false);
