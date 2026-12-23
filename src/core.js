@@ -52,7 +52,8 @@ function isSamplePath(path) {
 }
 
 function normalizeServerUrl(url) {
-  let s = String(url == null ? "" : url).trim();
+  // управляющие символы (включая переводы строк) в адресе недопустимы
+  let s = String(url == null ? "" : url).replace(/[\u0000-\u001F\u007F]/g, "").trim();
   if (!s) return DEFAULT_SERVER_URL;
   if (!/^https?:\/\//i.test(s)) s = "http://" + s;
   s = s.replace(/\/+$/, "");
@@ -323,6 +324,12 @@ function parseServersList(value) {
   return out;
 }
 
+/** Маскирует логин/пароль в URL для логов и сообщений: http://user:pass@host → http://***@host */
+function redactUrl(value) {
+  const s = String(value == null ? "" : value);
+  return s.replace(/^(https?:\/\/)[^\/@\s]+@/i, "$1***@");
+}
+
 function serverLabel(url) {
   return normalizeServerUrl(url).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 }
@@ -402,6 +409,7 @@ function findEventEndpoint(doc) {
   const keys = Object.keys(paths);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
+    if (!/^\/[^\s\u0000-\u001F\u007F]+$/.test(key)) continue; // только безопасный путь
     if (!/\/(events?|sse|subscribe|notifications?|updates?)(\/|$)/i.test(key)) continue;
     const item = paths[key];
     if (item && typeof item === "object" && item.get) return key;
@@ -459,7 +467,12 @@ function formatWindowSize(width, height) {
 }
 
 function escapeAppleScriptString(s) {
-  return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  // Управляющие символы (в т.ч. переводы строк) заменяем пробелами: строка остаётся
+  // однострочной литеральной строкой AppleScript; кавычки и слеши экранируем.
+  return String(s == null ? "" : s)
+    .replace(/[\u0000-\u001F\u007F]+/g, " ")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"');
 }
 
 function buildChooseScript(promptText, items) {
@@ -507,6 +520,7 @@ module.exports = {
   parseTorrentsListResponse: parseTorrentsListResponse,
   parseServersList: parseServersList,
   serverLabel: serverLabel,
+  redactUrl: redactUrl,
   combineServerResults: combineServerResults,
   findEventEndpoint: findEventEndpoint,
   buildSwaggerArgs: buildSwaggerArgs,

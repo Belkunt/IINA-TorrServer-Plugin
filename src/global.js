@@ -345,12 +345,13 @@ async function curlRun(args) {
 function describeCurlError(base, res) {
   const status = res && typeof res.status === "number" ? res.status : -1;
   const stderr = res && res.stderr ? String(res.stderr).trim() : "";
+  const safeBase = lib.redactUrl(base);
   if (status === 7 || status === 28 || status === 6) {
-    return "TorrServer недоступен по адресу " + base + ".\n\n" +
+    return "TorrServer недоступен по адресу " + safeBase + ".\n\n" +
       "Проверьте, что сервис запущен (launchctl list | grep torrserver), " +
       "и адрес сервера в настройках плагина TorrServer.";
   }
-  return "Ошибка обращения к TorrServer (" + base + "): " + (stderr || "код " + status);
+  return "Ошибка обращения к TorrServer (" + safeBase + "): " + (stderr || "код " + status);
 }
 
 async function fetchServerVersion(base) {
@@ -530,7 +531,7 @@ function saveSettingsFromUi(payload) {
   } catch (error) {
     logError("preferences.set: " + getErrorMessage(error));
   }
-  log("settings saved: servers=" + servers.join(", ") + " save_to_db=" + saveDb + " ask_on_multiple=" + ask + " open_on_start=" + openOnStart);
+  log("settings saved: servers=" + servers.map(lib.redactUrl).join(", ") + " save_to_db=" + saveDb + " ask_on_multiple=" + ask + " open_on_start=" + openOnStart);
   listState = {
     servers: [],
     torrents: listState.torrents || [],
@@ -647,18 +648,7 @@ function stopEventSubscriptions() {
       clearTimeout(sub.reconnectTimer);
       sub.reconnectTimer = null;
     }
-    if (sub.pidFile) {
-      try {
-        void utils.exec("/bin/sh", [
-          "-c",
-          'p="$(cat "$1" 2>/dev/null)"; if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi; rm -f "$1"',
-          "sh",
-          sub.pidFile,
-        ]);
-      } catch (error) {
-        logError("stop subscription: " + getErrorMessage(error));
-      }
-    }
+    killSubProcess(sub);
   }
   eventSubs = {};
 }
@@ -678,20 +668,55 @@ async function detectEventEndpoint(url) {
     }
   }
   eventCapabilityCache[key] = endpoint;
-  log("event subscription " + key + ": " + (endpoint ? "supported (" + endpoint + ")" : "not supported"));
+  log("event subscription " + lib.redactUrl(key) + ": " + (endpoint ? "supported (" + endpoint + ")" : "not supported"));
   return endpoint;
 }
 
+const EVENTS_REFRESH_MIN_INTERVAL_MS = 1500;
+let lastEventsRefreshAt = 0;
+let eventsRefreshTimer = null;
+
 function triggerEventsRefresh(url) {
   if (uiMode !== "list") return;
-  log("torrent list event from " + url + " -> refresh list");
-  void fetchTorrentsList();
+  const now = Date.now();
+  const run = function () {
+    lastEventsRefreshAt = Date.now();
+    if (uiMode === "list") {
+      log("torrent list event from " + lib.redactUrl(url) + " -> refresh list");
+      void fetchTorrentsList();
+    }
+  };
+  if (now - lastEventsRefreshAt >= EVENTS_REFRESH_MIN_INTERVAL_MS) {
+    run();
+  } else if (!eventsRefreshTimer) {
+    eventsRefreshTimer = setTimeout(function () {
+      eventsRefreshTimer = null;
+      run();
+    }, EVENTS_REFRESH_MIN_INTERVAL_MS - (now - lastEventsRefreshAt));
+  }
+}
+
+const MAX_EVENT_STREAM_BYTES = 2 * 1024 * 1024;
+
+function killSubProcess(sub) {
+  if (!sub || !sub.pidFile) return;
+  try {
+    void utils.exec("/bin/sh", [
+      "-c",
+      'p="$(cat "$1" 2>/dev/null)"; case "$p" in ""|*[!0-9]*) ;; *) kill "$p" 2>/dev/null || true ;; esac; rm -f "$1"',
+      "sh",
+      sub.pidFile,
+    ]);
+  } catch (error) {
+    logError("kill subscription: " + getErrorMessage(error));
+  }
 }
 
 async function runEventStream(sub) {
   if (sub.stopped) return;
   const args = ["/usr/bin/curl"].concat(lib.buildSseArgs(sub.url + sub.endpoint));
   const script = 'echo $$ > "$1"; shift; exec "$@"';
+  let receivedBytes = 0;
   try {
     const res = await utils.exec(
       "/bin/sh",
@@ -699,6 +724,21 @@ async function runEventStream(sub) {
       null,
       function (chunk) {
         if (!chunk || !/\S/.test(chunk)) return;
+        receivedBytes += chunk.length;
+        if (receivedBytes > MAX_EVENT_STREAM_BYTES) {
+          logError("event stream limit exceeded (" + lib.redactUrl(sub.url) + "), stop subscription");
+          sub.stopped = true;
+          if (sub.refreshTimer) {
+            clearTimeout(sub.refreshTimer);
+            sub.refreshTimer = null;
+          }
+          if (sub.reconnectTimer) {
+            clearTimeout(sub.reconnectTimer);
+            sub.reconnectTimer = null;
+          }
+          killSubProcess(sub);
+          return;
+        }
         if (sub.refreshTimer) clearTimeout(sub.refreshTimer);
         sub.refreshTimer = setTimeout(function () {
           sub.refreshTimer = null;
@@ -708,10 +748,10 @@ async function runEventStream(sub) {
       null,
     );
     if (sub.stopped) return;
-    log("event stream closed (" + sub.url + "), status=" + (res && res.status));
+    log("event stream closed (" + lib.redactUrl(sub.url) + "), status=" + (res && res.status));
   } catch (error) {
     if (sub.stopped) return;
-    logError("event stream error (" + sub.url + "): " + getErrorMessage(error));
+    logError("event stream error (" + lib.redactUrl(sub.url) + "): " + getErrorMessage(error));
   }
   if (sub.stopped) return;
   sub.reconnectTimer = setTimeout(function () {
@@ -737,7 +777,7 @@ async function ensureEventSubscription(url) {
   try {
     await utils.exec("/bin/sh", [
       "-c",
-      'if [ -f "$1" ]; then kill "$(cat "$1")" 2>/dev/null || true; rm -f "$1"; fi',
+      'if [ -f "$1" ]; then p="$(cat "$1" 2>/dev/null)"; case "$p" in ""|*[!0-9]*) ;; *) kill "$p" 2>/dev/null || true ;; esac; rm -f "$1"; fi',
       "sh",
       pidFile,
     ]);
@@ -754,7 +794,7 @@ async function ensureEventSubscription(url) {
     reconnectTimer: null,
   };
   eventSubs[key] = sub;
-  log("subscribed to events: " + key + endpoint);
+  log("subscribed to events: " + lib.redactUrl(key) + endpoint);
   void runEventStream(sub);
 }
 

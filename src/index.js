@@ -185,12 +185,13 @@ async function curlRun(args) {
 function describeCurlError(base, res) {
   const status = res && typeof res.status === "number" ? res.status : -1;
   const stderr = res && res.stderr ? String(res.stderr).trim() : "";
+  const safeBase = lib.redactUrl(base);
   if (status === 7 || status === 28 || status === 6) {
-    return "TorrServer недоступен по адресу " + base + ".\n\n" +
+    return "TorrServer недоступен по адресу " + safeBase + ".\n\n" +
       "Проверьте, что сервис запущен (launchctl list | grep torrserver), " +
       "и адрес сервера в настройках плагина TorrServer.";
   }
-  return "Ошибка обращения к TorrServer (" + base + "): " + (stderr || "код " + status);
+  return "Ошибка обращения к TorrServer (" + safeBase + "): " + (stderr || "код " + status);
 }
 
 async function fetchServerVersion(base) {
