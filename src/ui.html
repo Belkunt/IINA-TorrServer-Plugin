@@ -754,6 +754,7 @@
     <div class="toolbar">
       <button class="primary" id="btn-open-torrent">Открыть .torrent…</button>
       <button id="btn-web">Веб-интерфейс</button>
+      <button id="btn-update-torrserver" style="display: none">Обновить</button>
       <div class="spacer"></div>
       <button class="icon-btn" id="btn-refresh" title="Обновить список" aria-label="Обновить список">
         <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -825,6 +826,7 @@
       var listCount = document.getElementById("list-count");
       var refreshBtn = document.getElementById("btn-refresh");
       var webBtn = document.getElementById("btn-web");
+      var updateTorrServerBtn = document.getElementById("btn-update-torrserver");
       var openTorrentBtn = document.getElementById("btn-open-torrent");
       var settingsBtn = document.getElementById("btn-settings");
       var settingsPanel = document.getElementById("settings-panel");
@@ -1083,8 +1085,33 @@
         var removingKey = state.removingKey || "";
         var playlistBusyKey = state.playlistBusyKey || "";
         var loading = !!state.loading;
-        var error = state.error || "";
+        var localServer = state.localServer && typeof state.localServer === "object" ? state.localServer : {};
+        var error = state.error || localServer.error || "";
         var servers = Array.isArray(state.servers) ? state.servers : [];
+        if (webBtn) {
+          if (!localServer.checked) {
+            webBtn.textContent = "Веб-интерфейс";
+            webBtn.title = "Открыть веб-интерфейс TorrServer";
+            webBtn.disabled = false;
+          } else if (!localServer.detected) {
+            webBtn.textContent = localServer.installing === "install" ? "Установка…" : "Установить TorrServer";
+            webBtn.title = "Установить TorrServer (официальный скрипт YouROK/TorrServer)";
+            webBtn.disabled = !!localServer.installing;
+          } else {
+            webBtn.textContent = "Веб-интерфейс";
+            webBtn.title = "Открыть веб-интерфейс TorrServer";
+            webBtn.disabled = false;
+          }
+        }
+        if (updateTorrServerBtn) {
+          var showUpdate = !!(localServer.checked && localServer.detected && localServer.updateAvailable);
+          updateTorrServerBtn.style.display = (showUpdate || localServer.installing === "update") ? "" : "none";
+          updateTorrServerBtn.disabled = !!localServer.installing;
+          updateTorrServerBtn.textContent = localServer.installing === "update" ? "Обновление…" : "Обновить";
+          updateTorrServerBtn.title = localServer.latestVersion
+            ? "Обновить TorrServer: " + (localServer.version || "?") + " → " + localServer.latestVersion
+            : "Обновить TorrServer";
+        }
 
         if (state.settings && !settingsOpen) fillSettings(state.settings);
         updateServerFilter(servers);
@@ -1451,8 +1478,18 @@
         send("ui-refresh", {});
       });
       webBtn.addEventListener("click", function () {
+        var localServer = lastState && lastState.localServer ? lastState.localServer : {};
+        if (localServer.checked && !localServer.detected) {
+          send("ui-install-torrserver", {});
+          return;
+        }
         send("ui-open-web", {});
       });
+      if (updateTorrServerBtn) {
+        updateTorrServerBtn.addEventListener("click", function () {
+          send("ui-update-torrserver", {});
+        });
+      }
       searchInput.addEventListener("input", function () {
         if (lastState) renderMain(lastState);
         scheduleUiStateSend();

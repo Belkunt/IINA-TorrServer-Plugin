@@ -915,6 +915,61 @@ function restoreWindowFrame(saved, screens, activeVisible) {
   };
 }
 
+
+function parseTorrServerVersion(value) {
+  const text = String(value == null ? "" : value).trim();
+  if (!text) return "";
+  let match = text.match(/MatriX[\s._-]*(\d+(?:\.\d+)*)/i);
+  if (match) return "MatriX." + match[1];
+  match = text.match(/\b(\d+(?:\.\d+)+)\b/);
+  if (match) return match[1];
+  match = text.match(/\b(\d+)\b/);
+  return match ? match[1] : "";
+}
+
+function compareTorrServerVersions(left, right) {
+  const a = parseTorrServerVersion(left);
+  const b = parseTorrServerVersion(right);
+  if (!a || !b) return 0;
+  const pa = ((a.match(/\d+(?:\.\d+)*/) || [""])[0]).split(".").map(function (n) { return Number(n) || 0; });
+  const pb = ((b.match(/\d+(?:\.\d+)*/) || [""])[0]).split(".").map(function (n) { return Number(n) || 0; });
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x > y) return 1;
+    if (x < y) return -1;
+  }
+  return 0;
+}
+
+function isTorrServerUpdateAvailable(installed, latest) {
+  if (!installed || !latest) return false;
+  return compareTorrServerVersions(latest, installed) > 0;
+}
+
+function filterTorrServerBinaryPaths(text) {
+  const lines = String(text == null ? "" : text).split(/\r?\n/);
+  const out = [];
+  const seen = {};
+  for (let i = 0; i < lines.length; i++) {
+    const line = String(lines[i] || "").trim();
+    if (!line || line.length > 2048) continue;
+    const base = line.split("/").pop();
+    if (!/^TorrServer(?:-gst)?-darwin-(?:arm64|amd64)$/.test(base) && base !== "TorrServer") continue;
+    if (seen[line]) continue;
+    seen[line] = true;
+    out.push(line);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function isLocalServerUrl(url) {
+  const s = normalizeServerUrl(url);
+  return /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(s);
+}
+
 module.exports = {
   DEFAULT_SERVER_URL: DEFAULT_SERVER_URL,
   VIDEO_EXTENSIONS: VIDEO_EXTENSIONS,
@@ -975,4 +1030,9 @@ module.exports = {
   centerWindowPosition: centerWindowPosition,
   escapeAppleScriptString: escapeAppleScriptString,
   buildChooseScript: buildChooseScript,
+  parseTorrServerVersion: parseTorrServerVersion,
+  compareTorrServerVersions: compareTorrServerVersions,
+  isTorrServerUpdateAvailable: isTorrServerUpdateAvailable,
+  filterTorrServerBinaryPaths: filterTorrServerBinaryPaths,
+  isLocalServerUrl: isLocalServerUrl,
 };

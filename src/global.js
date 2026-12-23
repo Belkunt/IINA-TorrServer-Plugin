@@ -65,6 +65,23 @@ let listGeneration = 0;
 let activeFetchResults = {};
 let eventCapabilityCache = {};
 let eventSubs = {};
+// Локальный TorrServer: обнаружение на диске, проверка версии/обновлений, установка/обновление.
+let localServerState = {
+  checked: false,
+  checking: false,
+  detected: false,
+  binaryPath: "",
+  version: "",
+  latestVersion: "",
+  updateAvailable: false,
+  installing: "",
+  error: "",
+};
+let localServerCheckPromise = null;
+let localServerLastCheckAt = 0;
+let latestTorrServerCache = { version: "", at: 0 };
+let localServerInstallInFlight = false;
+let localServerInstallTimer = null;
 
 function log(msg) {
   try {
@@ -218,12 +235,19 @@ function ensureUi() {
     });
     standaloneWindow.onMessage("ui-refresh", function () {
       void fetchTorrentsList();
+      void refreshLocalTorrServerStatus(false, true);
     });
     standaloneWindow.onMessage("ui-play", function (payload) {
       void playTorrentFromList(payload && payload.hash, payload && payload.server);
     });
     standaloneWindow.onMessage("ui-open-web", function () {
       openWebInterface();
+    });
+    standaloneWindow.onMessage("ui-install-torrserver", function () {
+      void installOrUpdateTorrServer("install");
+    });
+    standaloneWindow.onMessage("ui-update-torrserver", function () {
+      void installOrUpdateTorrServer("update");
     });
     standaloneWindow.onMessage("ui-open-torrent", function () {
       void openTorrentFromDialog();
@@ -867,6 +891,270 @@ function decorateTorrents(torrents) {
   return out;
 }
 
+const TORRSERVER_INSTALL_SCRIPT_URL = "https://raw.githubusercontent.com/YouROK/TorrServer/master/installTorrServerMac.sh";
+const TORRSERVER_LATEST_API_URL = "https://api.github.com/repos/YouROK/TorrServer/releases/latest";
+const TORRSERVER_LATEST_TTL_MS = 15 * 60 * 1000;
+const LOCAL_TORRSERVER_CHECK_MIN_INTERVAL_MS = 5000;
+const LOCAL_TORRSERVER_INSTALL_POLL_MS = 2000;
+const LOCAL_TORRSERVER_INSTALL_TIMEOUT_MS = 15 * 60 * 1000;
+
+const LOCAL_TORRSERVER_DISCOVERY_SCRIPT = [
+  ": torrentServerDiscovery",
+  "set -u",
+  "HOME_DIR=\"${HOME:-}\"",
+  "emit() {",
+  "  [ -n \"$1\" ] || return 0",
+  "  [ -f \"$1\" ] && [ -x \"$1\" ] && printf '%s\\n' \"$1\"",
+  "}",
+  "for p in /Users/Shared/TorrServer/TorrServer-darwin-arm64 /Users/Shared/TorrServer/TorrServer-darwin-amd64 /Users/Shared/TorrServer/TorrServer-gst-darwin-arm64 /Users/Shared/TorrServer/TorrServer-gst-darwin-amd64 /usr/local/bin/TorrServer /opt/homebrew/bin/TorrServer /Applications/TorrServer.app/Contents/MacOS/TorrServer; do",
+  "  emit \"$p\"",
+  "done",
+  "for plist in /Library/LaunchDaemons/torrserver.plist /Library/LaunchAgents/torrserver.plist \"$HOME_DIR/Library/LaunchAgents/torrserver.plist\"; do",
+  "  [ -f \"$plist\" ] || continue",
+  "  p=$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - \"$plist\" 2>/dev/null || true)",
+  "  if [ -z \"$p\" ]; then p=$(/usr/bin/plutil -extract Program raw -o - \"$plist\" 2>/dev/null || true); fi",
+  "  emit \"$p\"",
+  "done",
+  "/bin/ps ax -o command= 2>/dev/null | while IFS= read -r line; do",
+  "  set -- $line",
+  "  p=\"${1:-}\"",
+  "  case \"${p##*/}\" in",
+  "    TorrServer|TorrServer-darwin-arm64|TorrServer-darwin-amd64|TorrServer-gst-darwin-*) emit \"$p\" ;;",
+  "  esac",
+  "done",
+  "/usr/bin/mdfind -onlyin /Users/Shared -onlyin /usr/local -onlyin /opt/homebrew -onlyin /Applications -onlyin \"$HOME_DIR/Applications\" -onlyin \"$HOME_DIR\" -name TorrServer 2>/dev/null | while IFS= read -r p; do",
+  "  case \"${p##*/}\" in",
+  "    TorrServer|TorrServer-darwin-*|TorrServer-gst-darwin-*) emit \"$p\" ;;",
+  "  esac",
+  "done",
+  "for dir in /Users/Shared/TorrServer \"$HOME_DIR/Applications\" \"$HOME_DIR/TorrServer\" /Applications /usr/local/bin /opt/homebrew/bin; do",
+  "  [ -d \"$dir\" ] || continue",
+  "  /usr/bin/find \"$dir\" -maxdepth 3 -type f \\( -name 'TorrServer' -o -name 'TorrServer-darwin-*' -o -name 'TorrServer-gst-darwin-*' \\) -perm -111 -print 2>/dev/null | head -20 | while IFS= read -r p; do emit \"$p\"; done",
+  "done",
+  "exit 0"
+].join("\n");
+
+function localServerPublicState() {
+  return {
+    checked: !!localServerState.checked,
+    checking: !!localServerState.checking,
+    detected: !!localServerState.detected,
+    binaryPath: localServerState.binaryPath || "",
+    version: localServerState.version || "",
+    latestVersion: localServerState.latestVersion || "",
+    updateAvailable: !!localServerState.updateAvailable,
+    installing: localServerState.installing || "",
+    error: localServerState.error || "",
+  };
+}
+
+async function discoverLocalTorrServerBinaryPaths() {
+  try {
+    if (typeof utils === "undefined" || !utils || typeof utils.exec !== "function") return [];
+    const res = await utils.exec("/bin/sh", ["-c", LOCAL_TORRSERVER_DISCOVERY_SCRIPT]);
+    const out = res && res.status === 0 ? String(res.stdout || "") : "";
+    return lib.filterTorrServerBinaryPaths(out);
+  } catch (error) {
+    logError("local TorrServer discovery: " + getErrorMessage(error));
+    return [];
+  }
+}
+
+async function probeLocalTorrServerEcho() {
+  try {
+    if (typeof utils === "undefined" || !utils || typeof utils.exec !== "function") return null;
+    const urls = [];
+    const addUrl = function (url) {
+      const normalized = lib.normalizeServerUrl(url);
+      if (!normalized || !lib.isLocalServerUrl(normalized)) return;
+      if (urls.indexOf(normalized) < 0) urls.push(normalized);
+    };
+    const configured = getServers();
+    for (let i = 0; i < configured.length; i++) addUrl(configured[i]);
+    addUrl("http://127.0.0.1:8090");
+    for (let i = 0; i < urls.length; i++) {
+      try {
+        const res = await utils.exec("/usr/bin/curl", ["-sS", "-m", "2", urls[i] + "/echo"]);
+        if (res && res.status === 0) {
+          const text = String(res.stdout || "").trim();
+          if (text) {
+            const version = lib.parseTorrServerVersion(text) || text.slice(0, 64);
+            return { version: version, url: urls[i] };
+          }
+        }
+      } catch (_) { /* ignore */ }
+    }
+  } catch (error) {
+    logError("local TorrServer echo: " + getErrorMessage(error));
+  }
+  return null;
+}
+
+async function fetchLatestTorrServerVersion(force) {
+  const now = Date.now();
+  if (!force && latestTorrServerCache.version && now - latestTorrServerCache.at < TORRSERVER_LATEST_TTL_MS) {
+    return latestTorrServerCache.version;
+  }
+  try {
+    if (typeof utils === "undefined" || !utils || typeof utils.exec !== "function") return latestTorrServerCache.version || "";
+    const res = await utils.exec("/usr/bin/curl", [
+      "-fsSL", "-m", "12",
+      "-H", "User-Agent: IINA-TorrServer-Plugin",
+      "-H", "Accept: application/vnd.github+json",
+      TORRSERVER_LATEST_API_URL,
+    ]);
+    if (!res || res.status !== 0) {
+      logError("TorrServer latest version: GitHub API error status=" + (res && res.status));
+      return latestTorrServerCache.version || "";
+    }
+    let data = null;
+    try { data = JSON.parse(String(res.stdout || "")); } catch (_) { data = null; }
+    const raw = data && (data.tag_name || data.name);
+    const version = lib.parseTorrServerVersion(raw);
+    if (version) {
+      latestTorrServerCache = { version: version, at: Date.now() };
+      return version;
+    }
+  } catch (error) {
+    logError("TorrServer latest version: " + getErrorMessage(error));
+  }
+  return latestTorrServerCache.version || "";
+}
+
+async function refreshLocalTorrServerStatus(forceLatest, forceCheck) {
+  if (localServerCheckPromise) return localServerCheckPromise;
+  const now = Date.now();
+  if (!forceCheck && localServerState.checked && now - localServerLastCheckAt < LOCAL_TORRSERVER_CHECK_MIN_INTERVAL_MS) {
+    return localServerState;
+  }
+  localServerState = Object.assign({}, localServerState, { checking: true });
+  localServerCheckPromise = (async function () {
+    try {
+      const paths = await discoverLocalTorrServerBinaryPaths();
+      const binaryPath = paths.length ? paths[0] : "";
+      let version = "";
+      if (binaryPath) {
+        try {
+          const vres = await utils.exec(binaryPath, ["--version"]);
+          if (vres && vres.status === 0) version = lib.parseTorrServerVersion(vres.stdout);
+        } catch (error) {
+          logError("local TorrServer --version: " + getErrorMessage(error));
+        }
+      }
+      let echoInfo = null;
+      if (!version) {
+        echoInfo = await probeLocalTorrServerEcho();
+        if (echoInfo && echoInfo.version) version = echoInfo.version;
+      }
+      const detected = !!(binaryPath || echoInfo);
+      const latestVersion = await fetchLatestTorrServerVersion(forceLatest);
+      const officialLocal = binaryPath.indexOf("/Users/Shared/TorrServer/") === 0;
+      const updateAvailable = !!(officialLocal && binaryPath && version && latestVersion && lib.isTorrServerUpdateAvailable(version, latestVersion));
+      const installing = localServerInstallInFlight ? (localServerState.installing || "install") : "";
+      localServerState = {
+        checked: true,
+        checking: false,
+        detected: detected,
+        binaryPath: binaryPath,
+        version: version,
+        latestVersion: latestVersion,
+        updateAvailable: updateAvailable,
+        installing: installing,
+        error: "",
+      };
+      localServerLastCheckAt = Date.now();
+    } catch (error) {
+      logError("local TorrServer check: " + getErrorMessage(error));
+      localServerState = Object.assign({}, localServerState, { checked: true, checking: false });
+    } finally {
+      localServerCheckPromise = null;
+    }
+    if (uiMode === "list") uiPost("show-list", listPayload());
+    return localServerState;
+  })();
+  return localServerCheckPromise;
+}
+
+function stopLocalTorrServerInstallPoll() {
+  if (localServerInstallTimer) {
+    clearTimeout(localServerInstallTimer);
+    localServerInstallTimer = null;
+  }
+}
+
+function startLocalTorrServerInstallPoll(mode, startedAt) {
+  stopLocalTorrServerInstallPoll();
+  const tick = async function () {
+    localServerInstallTimer = null;
+    if (!localServerInstallInFlight) return;
+    await refreshLocalTorrServerStatus(false, true);
+    if (!localServerInstallInFlight) return;
+    const st = localServerState;
+    const done = mode === "update"
+      ? !!(st.binaryPath && st.version && st.latestVersion && !st.updateAvailable)
+      : !!(st.binaryPath && st.version);
+    if (done || Date.now() - startedAt >= LOCAL_TORRSERVER_INSTALL_TIMEOUT_MS) {
+      localServerInstallInFlight = false;
+      localServerState = Object.assign({}, localServerState, {
+        installing: "",
+        error: done ? "" : "Установка/обновление TorrServer не завершена (закройте Terminal и повторите при необходимости).",
+      });
+      if (uiMode === "list") uiPost("show-list", listPayload());
+      if (done) void fetchTorrentsList();
+      return;
+    }
+    localServerInstallTimer = setTimeout(tick, LOCAL_TORRSERVER_INSTALL_POLL_MS);
+    if (localServerInstallTimer && typeof localServerInstallTimer.unref === "function") localServerInstallTimer.unref();
+  };
+  localServerInstallTimer = setTimeout(tick, LOCAL_TORRSERVER_INSTALL_POLL_MS);
+  if (localServerInstallTimer && typeof localServerInstallTimer.unref === "function") localServerInstallTimer.unref();
+}
+
+async function installOrUpdateTorrServer(mode) {
+  if (localServerInstallInFlight) return;
+  const action = mode === "update" ? "update" : "install";
+  if (typeof utils === "undefined" || !utils || typeof utils.exec !== "function" ||
+      typeof utils.resolvePath !== "function" || typeof file === "undefined" || !file || typeof file.write !== "function") {
+    logError("TorrServer " + action + ": API плагина недоступны");
+    return;
+  }
+  localServerInstallInFlight = true;
+  localServerState = Object.assign({}, localServerState, { installing: action, error: "" });
+  if (uiMode === "list") uiPost("show-list", listPayload());
+  try {
+    const installDir = utils.resolvePath("@data/torrserver-install");
+    if (!installDir) throw new Error("Не удалось определить каталог @data");
+    await utils.exec("/bin/mkdir", ["-p", installDir]);
+    const scriptPath = installDir + "/installTorrServerMac.sh";
+    const dl = await utils.exec("/usr/bin/curl", ["-fsSL", "-m", "30", "-o", scriptPath, TORRSERVER_INSTALL_SCRIPT_URL]);
+    if (!dl || dl.status !== 0) throw new Error("Не удалось загрузить официальный скрипт установки TorrServer");
+    await utils.exec("/bin/chmod", ["755", scriptPath]);
+    const wrapperRel = "@data/torrserver-install/run_torrserver_" + action + ".command";
+    const wrapperPath = installDir + "/run_torrserver_" + action + ".command";
+    const argsText = action === "update" ? "--update --silent" : "--install --silent";
+    const wrapper = "#!/bin/bash\n" +
+      "cd " + shellQuote(installDir) + " || exit 1\n" +
+      "echo \"IINA to TorrServer Plugin: " + (action === "update" ? "обновление" : "установка") + " TorrServer (официальный скрипт YouROK/TorrServer)\"\n" +
+      "echo \"bash ./installTorrServerMac.sh " + argsText + "\"\n" +
+      "/bin/bash ./installTorrServerMac.sh " + argsText + "\n" +
+      "status=$?\n" +
+      "echo\n" +
+      "if [ $status -eq 0 ]; then echo \"Готово. Закройте окно Terminal и вернитесь в IINA.\"; else echo \"Ошибка установки (код $status).\"; fi\n" +
+      "exit $status\n";
+    file.write(wrapperRel, wrapper);
+    await utils.exec("/bin/chmod", ["755", wrapperPath]);
+    const openRes = await utils.exec("/usr/bin/open", ["-a", "Terminal", wrapperPath]);
+    if (!openRes || openRes.status !== 0) throw new Error("Не удалось открыть Terminal для установки TorrServer");
+    log("TorrServer " + action + ": official installer started in Terminal");
+    startLocalTorrServerInstallPoll(action, Date.now());
+  } catch (error) {
+    logError("TorrServer " + action + ": " + getErrorMessage(error));
+    localServerInstallInFlight = false;
+    localServerState = Object.assign({}, localServerState, { installing: "", error: getErrorMessage(error) });
+    if (uiMode === "list") uiPost("show-list", listPayload());
+  }
+}
+
 function listPayload() {
   lastPlaybackStateRaw = getPlaybackStateRaw();
   lastLocalStatusRaw = getLocalStatusRaw();
@@ -881,6 +1169,7 @@ function listPayload() {
     updatedAt: listState.updatedAt,
     settings: settingsPayload(),
     uiState: getUiState(),
+    localServer: localServerPublicState(),
   };
 }
 
@@ -1084,6 +1373,7 @@ function startViewedRefresh() {
 }
 
 async function fetchTorrentsList() {
+  void refreshLocalTorrServerStatus(false, false);
   const servers = getServers();
   const gen = ++listGeneration;
   activeFetchResults = {};
