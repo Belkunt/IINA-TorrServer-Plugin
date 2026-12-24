@@ -177,10 +177,13 @@ function pickMediaFile(fileStats) {
     });
     if (preferredPool.length) pool = preferredPool;
   }
+  // defaultFile — первый подходящий файл в порядке торрента (для старта без истории просмотра);
+  // file — самый крупный (сохранено для совместимости/кандидатов).
+  const defaultFile = pool[0];
   pool.sort(function (a, b) {
     return (Number(b.length) || 0) - (Number(a.length) || 0);
   });
-  return { file: pool[0], kind: kind, candidates: pool, mediaFiles: list };
+  return { file: pool[0], defaultFile: defaultFile, kind: kind, candidates: pool, mediaFiles: list };
 }
 
 function buildPlayUrl(serverUrl, hash, id) {
@@ -965,6 +968,162 @@ function isOfficialLocalTorrServerPath(path) {
   return p.indexOf("/Users/Shared/TorrServer/") === 0 || p === "/Users/Shared/TorrServer";
 }
 
+
+function readBencodeString(bytes, pos) {
+  if (pos >= bytes.length || bytes[pos] < 0x30 || bytes[pos] > 0x39) {
+    throw new Error("bencode: ожидалась строка");
+  }
+  let p = pos;
+  let len = 0;
+  while (p < bytes.length && bytes[p] >= 0x30 && bytes[p] <= 0x39) {
+    len = len * 10 + (bytes[p] - 0x30);
+    p++;
+  }
+  if (p >= bytes.length || bytes[p] !== 0x3a) throw new Error("bencode: нет ':'");
+  const start = p + 1;
+  const end = start + len;
+  if (end > bytes.length) throw new Error("bencode: строка выходит за границы");
+  return { start: start, end: end };
+}
+
+function skipBencodeValue(bytes, pos) {
+  const c = bytes[pos];
+  if (c === 0x69) { // i...e
+    let p = pos + 1;
+    while (p < bytes.length && bytes[p] !== 0x65) p++;
+    if (p >= bytes.length) throw new Error("bencode: незакрытое integer");
+    return p + 1;
+  }
+  if (c === 0x6c) { // l...e
+    let p = pos + 1;
+    while (p < bytes.length && bytes[p] !== 0x65) p = skipBencodeValue(bytes, p);
+    if (p >= bytes.length) throw new Error("bencode: незакрытый list");
+    return p + 1;
+  }
+  if (c === 0x64) { // d...e
+    let p = pos + 1;
+    while (p < bytes.length && bytes[p] !== 0x65) {
+      const key = readBencodeString(bytes, p);
+      p = skipBencodeValue(bytes, key.end);
+    }
+    if (p >= bytes.length) throw new Error("bencode: незакрытый dict");
+    return p + 1;
+  }
+  if (c >= 0x30 && c <= 0x39) return readBencodeString(bytes, pos).end;
+  throw new Error("bencode: неизвестный тип");
+}
+
+function bytesToAscii(bytes, start, end) {
+  let out = "";
+  for (let i = start; i < end; i++) out += String.fromCharCode(bytes[i]);
+  return out;
+}
+
+/** SHA-1 (возвращает hex) для Uint8Array/массива байт. */
+function sha1Hex(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const bitLen = bytes.length * 8;
+  const total = (((bytes.length + 1 + 8 + 63) >> 6) << 6);
+  const msg = new Uint8Array(total);
+  msg.set(bytes);
+  msg[bytes.length] = 0x80;
+  const view = new DataView(msg.buffer);
+  view.setUint32(total - 8, Math.floor(bitLen / 4294967296));
+  view.setUint32(total - 4, bitLen >>> 0);
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const w = new Uint32Array(80);
+  for (let off = 0; off < total; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4);
+    for (let i = 16; i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = ((x << 1) | (x >>> 31)) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const temp = (((a << 5) | (a >>> 27)) + f + e + k + w[i]) >>> 0;
+      e = d; d = c; c = ((b << 30) | (b >>> 2)) >>> 0; b = a; a = temp;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4].map(function (n) { return ("00000000" + n.toString(16)).slice(-8); }).join("");
+}
+
+/** Infohash .torrent (SHA-1 bencoded-словаря info). При ошибке возвращает "". */
+function torrentInfoHash(data) {
+  try {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (!bytes.length || bytes[0] !== 0x64) return "";
+    let p = 1;
+    while (p < bytes.length && bytes[p] !== 0x65) {
+      const key = readBencodeString(bytes, p);
+      const keyName = bytesToAscii(bytes, key.start, key.end);
+      const valStart = key.end;
+      const valEnd = skipBencodeValue(bytes, valStart);
+      if (keyName === "info") return sha1Hex(bytes.subarray(valStart, valEnd));
+      p = valEnd;
+    }
+  } catch (_) { /* ignore */ }
+  return "";
+}
+
+/**
+ * Выбор стартового файла торрента при открытии .torrent из Finder/диалога:
+ * при наличии локальной истории (current/просмотренные/playback_state) — продолжить с
+ * текущего/следующего непросмотренного; иначе — первый медиафайл в порядке торрента.
+ * Возвращает { file, fileId, startPosition, source } или null.
+ */
+function chooseTorrentStartFile(mediaFiles, localStatuses, playbackState, defaultFile) {
+  const raw = (Array.isArray(mediaFiles) ? mediaFiles : []).filter(function (f) {
+    return f && f.id !== undefined && f.id !== null && typeof f.path === "string";
+  }).slice().sort(function (a, b) { return Number(a.id) - Number(b.id); });
+  if (!raw.length) return null;
+  const local = localStatuses && typeof localStatuses === "object" ? localStatuses : {};
+  const media = [];
+  const normalized = {};
+  let currentFileId = null;
+  for (let i = 0; i < raw.length; i++) {
+    const f = raw[i];
+    const st = normalizeLocalStatus(local[String(f.id)]);
+    normalized[String(f.id)] = st;
+    if (st === "current" && currentFileId === null) currentFileId = f.id;
+    media.push({ id: f.id, path: f.path, length: f.length, media: true });
+  }
+  const viewed = localViewedIds(normalized);
+  const resume = computeResumeFile(media, viewed, playbackState, currentFileId);
+  if (resume) {
+    for (let i = 0; i < raw.length; i++) {
+      if (String(raw[i].id) === String(resume.fileId)) {
+        return {
+          file: raw[i],
+          fileId: raw[i].id,
+          startPosition: resume.position > 0 ? resume.position : 0,
+          source: resume.source,
+        };
+      }
+    }
+  }
+  let first = raw[0];
+  if (defaultFile && defaultFile.id !== undefined && defaultFile.id !== null) {
+    for (let i = 0; i < raw.length; i++) {
+      if (String(raw[i].id) === String(defaultFile.id)) { first = raw[i]; break; }
+    }
+  }
+  return { file: first, fileId: first.id, startPosition: 0, source: "first" };
+}
+
 module.exports = {
   DEFAULT_SERVER_URL: DEFAULT_SERVER_URL,
   PLUGIN_DISPLAY_NAME: PLUGIN_DISPLAY_NAME,
@@ -1030,4 +1189,7 @@ module.exports = {
   isLocalServerUrl: isLocalServerUrl,
   isOfficialLocalTorrServerPath: isOfficialLocalTorrServerPath,
   isTrustedTorrServerBinaryPath: isTrustedTorrServerBinaryPath,
+  sha1Hex: sha1Hex,
+  torrentInfoHash: torrentInfoHash,
+  chooseTorrentStartFile: chooseTorrentStartFile,
 };

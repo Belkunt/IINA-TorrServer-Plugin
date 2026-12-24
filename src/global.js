@@ -669,6 +669,51 @@ async function getTorrentStatus(base, hash) {
 /* Выбор файла и подготовка воспроизведения                            */
 /* ------------------------------------------------------------------ */
 
+function readLocalFileBytes(path) {
+  if (typeof file === "undefined" || !file || typeof file.handle !== "function") return null;
+  const handle = file.handle(path, "read");
+  if (!handle || typeof handle.readToEnd !== "function") return null;
+  try {
+    return handle.readToEnd();
+  } finally {
+    try { if (typeof handle.close === "function") handle.close(); } catch (_) { /* ignore */ }
+  }
+}
+
+function computeTorrentInfoHash(path) {
+  try {
+    const bytes = readLocalFileBytes(path);
+    if (!bytes) return "";
+    return lib.torrentInfoHash(bytes);
+  } catch (error) {
+    logError("torrent hash: " + getErrorMessage(error));
+    return "";
+  }
+}
+
+async function findExistingTorrent(base, hash) {
+  const target = String(hash || "").toLowerCase();
+  if (!target) return null;
+  try {
+    const res = await curlRun(lib.buildTorrentsListArgs(base));
+    if (!res || res.status !== 0) return null;
+    let list = [];
+    try { list = lib.parseTorrentsListResponse(res.stdout); } catch (_) { return null; }
+    let exists = false;
+    for (let i = 0; i < list.length; i++) {
+      if (String((list[i] && list[i].hash) || "").toLowerCase() === target) { exists = true; break; }
+    }
+    if (!exists) return null;
+    const status = await getTorrentStatus(base, hash);
+    if (!status || !status.hash || !Array.isArray(status.fileStats) || !status.fileStats.length) return null;
+    log("torrent already in TorrServer: " + hash);
+    return status;
+  } catch (error) {
+    logError("find existing torrent: " + getErrorMessage(error));
+    return null;
+  }
+}
+
 async function buildPlaybackTarget(parsed) {
   const base = getServerUrl();
   const safeBase = lib.redactUrl(base);
@@ -686,8 +731,16 @@ async function buildPlaybackTarget(parsed) {
   if (!utils.fileInPath(parsed.path)) {
     throw userError("Файл .torrent не найден: " + parsed.path);
   }
-  uiProgress("Загрузка торрента в TorrServer…", lib.basename(parsed.path));
-  const status = await uploadTorrentFile(base, parsed.path, saveToDb);
+  const infoHash = computeTorrentInfoHash(parsed.path);
+  let status = null;
+  if (infoHash) {
+    uiProgress("Проверка списка торрентов…", lib.basename(parsed.path));
+    status = await findExistingTorrent(base, infoHash);
+  }
+  if (!status) {
+    uiProgress("Загрузка торрента в TorrServer…", lib.basename(parsed.path));
+    status = await uploadTorrentFile(base, parsed.path, saveToDb);
+  }
   uiProgress("Обработка списка файлов…", status.name || lib.basename(parsed.path));
 
   const picked = lib.pickMediaFile(status.fileStats);
@@ -696,7 +749,17 @@ async function buildPlaybackTarget(parsed) {
       "В торренте «" + (status.name || status.title || "без названия") + "» не найдено видео- или аудиофайлов.",
     );
   }
-  const chosen = picked.file;
+  const stateKey = lib.normalizeServerUrl(base) + "|" + String(status.hash || "").toLowerCase();
+  const localStates = getLocalStatuses();
+  const pbStates = getPlaybackStates();
+  const chosenInfo = lib.chooseTorrentStartFile(
+    picked.mediaFiles,
+    localStates[stateKey] && typeof localStates[stateKey] === "object" ? localStates[stateKey] : {},
+    pbStates[stateKey] || null,
+    picked.defaultFile || picked.file
+  );
+  const chosen = chosenInfo ? chosenInfo.file : picked.file;
+  const startPosition = chosenInfo ? chosenInfo.startPosition : 0;
 
   const playUrl = lib.buildPlayUrl(base, status.hash, chosen.id);
   const title = lib.buildStreamTitle(status.name || status.title, chosen.path);
@@ -704,7 +767,15 @@ async function buildPlaybackTarget(parsed) {
   const playlistPlan = picked.mediaFiles.length > 1
     ? lib.buildPlaylistEntries(base, status.hash, picked.mediaFiles, chosen.id)
     : null;
-  return { playUrl: playUrl, title: title, file: chosen, status: status, playlistPlan: playlistPlan };
+  if (chosenInfo) log("start file: " + chosenInfo.fileId + " (" + chosenInfo.source + ")" + (startPosition > 0 ? " pos=" + startPosition : ""));
+  return {
+    playUrl: playUrl,
+    title: title,
+    file: chosen,
+    status: status,
+    playlistPlan: playlistPlan,
+    startPosition: startPosition,
+  };
 }
 
 async function createPlayerForUrl(playUrl, playlistPlan, startPosition) {
@@ -1770,7 +1841,7 @@ async function openTorrentFromDialog() {
     const target = await buildPlaybackTarget(parsed);
     uiProgress("Запуск воспроизведения…", target.title);
     uiCloseProgress();
-    await createPlayerForUrl(target.playUrl, target.playlistPlan);
+    await createPlayerForUrl(target.playUrl, target.playlistPlan, target.startPosition);
   } catch (error) {
     showMainWithError(getErrorMessage(error));
   } finally {

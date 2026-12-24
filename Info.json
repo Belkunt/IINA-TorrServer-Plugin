@@ -1,8 +1,8 @@
 {
   "name": "IINA to TorrServer Plugin by AiCoding",
   "identifier": "com.oleg.iina-torrserver",
-  "version": "1.4.3",
-  "ghVersion": 12,
+  "version": "1.4.4",
+  "ghVersion": 13,
   "description": "Загружает .torrent в TorrServer и открывает онлайн-просмотр в IINA. Поддержка нескольких серверов TorrServer (общий список торрентов со всех серверов), единое окно из меню «Плагины → IINA to TorrServer Plugin by AiCoding → Открыть IINA to TorrServer Plugin by AiCoding…», окно прогресса, опция «Загружать при запуске IINA». Работает при открытии .torrent из Finder и перетаскивании в IINA.",
   "author": {
     "name": "Oleg"
