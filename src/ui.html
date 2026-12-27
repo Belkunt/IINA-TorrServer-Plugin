@@ -1,0 +1,1630 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'" />
+  <title>IINA to TorrServer Plugin by AiCoding</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --card: #ffffff;
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --border: rgba(0, 0, 0, 0.12);
+      --accent: #0a7aff;
+      --accent-text: #ffffff;
+      --ok: #1a8f47;
+      --ok-bg: rgba(48, 209, 88, 0.18);
+      --warn: #a35f00;
+      --warn-bg: rgba(255, 159, 10, 0.2);
+      --err: #c62828;
+      --err-bg: rgba(255, 69, 58, 0.14);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1c1c1e;
+        --card: #2c2c2e;
+        --text: #f2f2f7;
+        --muted: #98989d;
+        --border: rgba(255, 255, 255, 0.14);
+        --accent: #0a84ff;
+        --accent-text: #ffffff;
+        --ok: #32d74b;
+        --ok-bg: rgba(50, 215, 75, 0.16);
+        --warn: #ffb340;
+        --warn-bg: rgba(255, 179, 64, 0.18);
+        --err: #ff6b61;
+        --err-bg: rgba(255, 69, 58, 0.18);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      height: 100%;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    .view {
+      display: none;
+      height: 100%;
+    }
+
+    .view.active {
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ---------- Логотип ---------- */
+
+    .logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #0a63ee, #0ac8b9);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+    }
+
+    .logo svg {
+      width: 15px;
+      height: 15px;
+      fill: #ffffff;
+      margin-left: 1px;
+    }
+
+    /* ---------- Окно прогресса ---------- */
+
+    #progress-view {
+      padding: 22px 24px 18px;
+      gap: 11px;
+      justify-content: center;
+    }
+
+    .progress-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand {
+      font-weight: 600;
+      font-size: 13px;
+    }
+
+    .brand small {
+      display: block;
+      font-weight: 400;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .stage {
+      margin-top: 6px;
+      font-size: 17px;
+      font-weight: 650;
+      line-height: 1.25;
+    }
+
+    .detail {
+      color: var(--muted);
+      font-size: 12px;
+      min-height: 17px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .bar {
+      height: 6px;
+      border-radius: 3px;
+      background: var(--border);
+      overflow: hidden;
+      position: relative;
+    }
+
+    .bar > div {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 36%;
+      border-radius: 3px;
+      background: var(--accent);
+      animation: slide 1.25s ease-in-out infinite;
+    }
+
+    @keyframes slide {
+      0% {
+        left: -40%;
+      }
+      100% {
+        left: 102%;
+      }
+    }
+
+    .progress-foot {
+      display: flex;
+      justify-content: space-between;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    /* ---------- Основное окно ---------- */
+
+    #main-view {
+      padding: 14px 16px 10px;
+      gap: 10px;
+    }
+
+    .head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .head-title {
+      min-width: 0;
+    }
+
+    .title {
+      font-size: 16px;
+      font-weight: 650;
+      line-height: 1.2;
+    }
+
+    .sub {
+      color: var(--muted);
+      font-size: 11px;
+      margin-top: 1px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .spacer {
+      flex: 1;
+    }
+
+    button {
+      font: inherit;
+      color: var(--text);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    button:hover {
+      border-color: var(--accent);
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+
+    button.primary:hover {
+      filter: brightness(1.08);
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    button.icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 5px 8px;
+      min-width: 30px;
+    }
+
+    button.icon-btn svg {
+      width: 15px;
+      height: 15px;
+      display: block;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.6;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    button.icon-btn.loading svg {
+      animation: spin 0.9s linear infinite;
+    }
+
+    @keyframes spin {
+      from {
+        transform: rotate(0deg);
+      }
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .filters {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .filters input[type="search"],
+    .filters select {
+      font: inherit;
+      color: var(--text);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 8px;
+      height: 29px;
+    }
+
+    .filters input[type="search"] {
+      flex: 1;
+      min-width: 180px;
+      user-select: text;
+    }
+
+    .filters select {
+      max-width: 260px;
+    }
+
+    .filters input[type="search"]:focus,
+    .filters select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .item-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    button.danger {
+      color: var(--err);
+    }
+
+    button.danger:hover:not(:disabled) {
+      border-color: var(--err);
+      background: var(--err-bg);
+    }
+
+    .banner {
+      display: none;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      background: var(--err-bg);
+      color: var(--err);
+      white-space: pre-wrap;
+      user-select: text;
+    }
+
+    .banner.show {
+      display: block;
+    }
+
+    .settings {
+      display: none;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .settings.open {
+      display: flex;
+    }
+
+    .settings label.field-label {
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .settings input[type="text"],
+    .settings textarea {
+      font: inherit;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      width: 100%;
+      user-select: text;
+    }
+
+    .settings textarea {
+      resize: vertical;
+      min-height: 58px;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 12px;
+    }
+
+    .settings input[type="text"]:focus,
+    .settings textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .servers {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .server-pill {
+      padding: 1px 8px;
+      border-radius: 99px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--border);
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .server-pill.ok {
+      background: var(--ok-bg);
+      color: var(--ok);
+    }
+
+    .server-pill.err {
+      background: var(--err-bg);
+      color: var(--err);
+    }
+
+    .settings .check {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .settings-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .list-body {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-right: 2px;
+    }
+
+    .empty {
+      color: var(--muted);
+      text-align: center;
+      margin: auto 0;
+      padding: 24px;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .item {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .item:hover {
+      border-color: var(--accent);
+    }
+
+    .item.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+
+    .local-status-btn {
+      flex: none;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 1px 4px;
+      min-width: 20px;
+      margin-right: 2px;
+      border-radius: 4px;
+      cursor: pointer;
+      opacity: 0.45;
+    }
+
+    .local-status-btn.viewed {
+      color: #2e9e5b;
+      opacity: 1;
+    }
+
+    .local-status-btn.current {
+      color: var(--accent);
+      opacity: 1;
+    }
+
+    .local-status-btn:hover:not(:disabled) {
+      opacity: 1;
+      background: rgba(10, 122, 255, 0.12);
+    }
+
+    .local-status-btn:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .file-server-mark {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      margin-right: 4px;
+      border: 1px solid var(--muted);
+      border-radius: 50%;
+      font-size: 9px;
+      font-weight: 700;
+      color: var(--muted);
+      opacity: 0.4;
+      user-select: none;
+    }
+
+    .file-server-mark.viewed {
+      color: #2e9e5b;
+      border-color: #2e9e5b;
+      opacity: 1;
+    }
+
+    .file-row.local-viewed .file-path {
+      color: var(--muted);
+    }
+
+    .file-row.local-current .file-path {
+      font-weight: 600;
+    }
+
+    .item-row {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      padding: 10px 12px;
+    }
+
+    .expand-btn {
+      padding: 4px;
+      min-width: 24px;
+      border-color: transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+
+    .expand-btn:hover:not(:disabled) {
+      color: var(--text);
+      border-color: transparent;
+      background: transparent;
+    }
+
+    .expand-btn svg {
+      width: 13px;
+      height: 13px;
+      transition: transform 0.12s ease;
+    }
+
+    .expand-btn.expanded svg {
+      transform: rotate(90deg);
+    }
+
+    .expand-spacer {
+      width: 24px;
+      flex: none;
+    }
+
+    .file-list {
+      border-top: 1px solid var(--border);
+      padding: 6px 12px 8px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .file-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 3px 2px;
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .file-row.non-media {
+      color: var(--muted);
+      cursor: default;
+    }
+
+    .file-row input[type="checkbox"] {
+      flex: none;
+    }
+
+    .file-path {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .file-size {
+      flex: none;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .view-meter {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 2px;
+      max-width: 100%;
+      vertical-align: middle;
+    }
+
+    .view-tick {
+      display: inline-block;
+      width: 4px;
+      height: 12px;
+      border-radius: 2px;
+      background: var(--muted);
+      opacity: 0.25;
+    }
+
+    .view-tick.watched {
+      background: #2e9e5b;
+      opacity: 1;
+    }
+
+    .view-tick.current {
+      width: 10px;
+      height: 12px;
+      background: transparent;
+      color: var(--accent);
+      opacity: 1;
+      font-size: 8px;
+      line-height: 12px;
+      text-align: center;
+    }
+
+    .file-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--border);
+    }
+
+    button.add-playlist-btn {
+      font-size: 12px;
+      background: var(--card);
+      color: var(--accent);
+      border-color: var(--accent);
+      filter: none;
+    }
+
+    button.add-playlist-btn:hover:not(:disabled),
+    button.add-playlist-btn:focus-visible:not(:disabled) {
+      background: var(--accent);
+      color: var(--accent-text);
+      border-color: var(--accent);
+      filter: none;
+    }
+
+    .item-main {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .item-name {
+      font-weight: 600;
+      font-size: 13px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .item-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .badge {
+      padding: 1px 7px;
+      border-radius: 99px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--border);
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .badge.ok {
+      background: var(--ok-bg);
+      color: var(--ok);
+    }
+
+    .badge.warn {
+      background: var(--warn-bg);
+      color: var(--warn);
+    }
+
+    .badge.err {
+      background: var(--err-bg);
+      color: var(--err);
+    }
+
+    .hash {
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 10.5px;
+    }
+
+    .list-foot {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="progress-view" class="view">
+    <div class="progress-head">
+      <div class="logo">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.8v12.4c0 .6.6.9 1.1.6l9.5-6.2c.5-.3.5-1 0-1.3L4.1 1.2C3.6.9 3 1.2 3 1.8z"/></svg>
+      </div>
+      <div class="brand">IINA to TorrServer Plugin by AiCoding</div>
+    </div>
+    <div class="stage" id="stage">Подготовка…</div>
+    <div class="detail" id="detail"></div>
+    <div class="bar"><div></div></div>
+    <div class="progress-foot">
+      <span>Загрузка торрента и запуск потока</span>
+      <span id="elapsed">0 с</span>
+    </div>
+  </div>
+
+  <div id="main-view" class="view">
+    <div class="head">
+      <div class="logo">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.8v12.4c0 .6.6.9 1.1.6l9.5-6.2c.5-.3.5-1 0-1.3L4.1 1.2C3.6.9 3 1.2 3 1.8z"/></svg>
+      </div>
+      <div class="head-title">
+        <div class="title">IINA to TorrServer Plugin by AiCoding</div>
+        <div class="sub" id="servers-count"></div>
+      </div>
+    </div>
+
+    <div class="servers" id="servers-list"></div>
+
+    <div class="toolbar">
+      <button class="primary" id="btn-open-torrent">Открыть .torrent…</button>
+      <button id="btn-web">Веб-интерфейс</button>
+      <button id="btn-update-torrserver" style="display: none">Обновить</button>
+      <div class="spacer"></div>
+      <button class="icon-btn" id="btn-refresh" title="Обновить список" aria-label="Обновить список">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89" />
+          <path d="M13.5 2.5v3.2h-3.2" />
+        </svg>
+      </button>
+      <button id="btn-settings">Настройки</button>
+    </div>
+
+    <div class="filters">
+      <input type="search" id="search-input" placeholder="Поиск по названию фильма…" autocomplete="off" spellcheck="false" />
+      <select id="server-filter" title="Фильтр по серверу">
+        <option value="">Все серверы</option>
+      </select>
+    </div>
+
+    <div class="settings" id="settings-panel">
+      <label class="field-label" for="input-servers">Серверы TorrServer (по одному адресу в строке)</label>
+      <textarea id="input-servers" rows="3" placeholder="http://localhost:8090" spellcheck="false" autocomplete="off"></textarea>
+      <div class="sub">Первый в списке — основной: на него загружаются новые .torrent и открывается «Веб-интерфейс».</div>
+      <label class="check"><input type="checkbox" id="chk-save-db" /> Сохранять торренты в базе TorrServer (save)</label>
+      <label class="check"><input type="checkbox" id="chk-open-on-start" /> Загружать при запуске IINA</label>
+      <div class="sub" style="margin-top: -4px">Открывать окно TorrServer при запуске IINA и при закрытии окна плеера после просмотра.</div>
+      <div class="settings-actions">
+        <span class="sub" id="settings-note"></span>
+        <div class="spacer"></div>
+        <button id="btn-register-torrent" type="button">Назначить для .torrent</button>
+        <button id="btn-settings-cancel">Отмена</button>
+        <button class="primary" id="btn-settings-save">Сохранить</button>
+      </div>
+      <div class="sub" id="register-torrent-status" style="margin-top: 4px"></div>
+    </div>
+
+    <div class="banner" id="list-error"></div>
+    <div class="list-body" id="list-body"></div>
+    <div class="list-foot">
+      <span id="list-count"></span>
+      <span class="spacer"></span>
+      <span>Удаление — кнопкой с корзиной у строки</span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var hasIina = !!(window.iina && typeof window.iina.postMessage === "function");
+
+      function send(name, data) {
+        if (!hasIina) return;
+        try {
+          window.iina.postMessage(name, data || {});
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      var progressView = document.getElementById("progress-view");
+      var mainView = document.getElementById("main-view");
+      var stageEl = document.getElementById("stage");
+      var detailEl = document.getElementById("detail");
+      var elapsedEl = document.getElementById("elapsed");
+      var listBody = document.getElementById("list-body");
+      var listError = document.getElementById("list-error");
+      var serversList = document.getElementById("servers-list");
+      var serversCount = document.getElementById("servers-count");
+      var listCount = document.getElementById("list-count");
+      var refreshBtn = document.getElementById("btn-refresh");
+      var webBtn = document.getElementById("btn-web");
+      var updateTorrServerBtn = document.getElementById("btn-update-torrserver");
+      var openTorrentBtn = document.getElementById("btn-open-torrent");
+      var settingsBtn = document.getElementById("btn-settings");
+      var settingsPanel = document.getElementById("settings-panel");
+      var settingsSaveBtn = document.getElementById("btn-settings-save");
+      var settingsCancelBtn = document.getElementById("btn-settings-cancel");
+      var settingsNote = document.getElementById("settings-note");
+      var inputServers = document.getElementById("input-servers");
+      var searchInput = document.getElementById("search-input");
+      var serverFilter = document.getElementById("server-filter");
+      var chkSaveDb = document.getElementById("chk-save-db");
+      var chkOpenOnStart = document.getElementById("chk-open-on-start");
+      var registerTorrentBtn = document.getElementById("btn-register-torrent");
+      var registerTorrentStatus = document.getElementById("register-torrent-status");
+
+      var startedAt = Date.now();
+      var timer = null;
+      var settingsOpen = false;
+      var currentSettings = null;
+      var lastState = null;
+      var lastServerOptionsKey = "";
+      var expandedKeys = {};
+      var selectedFilesByKey = {};
+      var activeKey = "";
+      var uiStateHydrated = false;
+      var pendingScrollRestore = null;
+      var pendingServerFilter = "";
+      var uiStateTimer = null;
+      var registerTorrentTimer = null;
+      var registerTorrentPendingId = "";
+      var registerTorrentStartedAt = 0;
+
+      function collectUiState() {
+        return {
+          search: searchInput.value || "",
+          serverFilter: serverFilter.value || "",
+          activeKey: activeKey || "",
+          scrollTop: Math.round(listBody.scrollTop || 0),
+          expandedKeys: expandedKeys,
+          selectedFilesByKey: selectedFilesByKey,
+        };
+      }
+
+      function sendUiStateNow() {
+        if (uiStateTimer) {
+          clearTimeout(uiStateTimer);
+          uiStateTimer = null;
+        }
+        send("ui-state", collectUiState());
+      }
+
+      function scheduleUiStateSend() {
+        if (uiStateTimer) clearTimeout(uiStateTimer);
+        uiStateTimer = setTimeout(function () {
+          uiStateTimer = null;
+          send("ui-state", collectUiState());
+        }, 250);
+      }
+
+      function hydrateUiState(saved) {
+        saved = saved && typeof saved === "object" ? saved : {};
+        expandedKeys = {};
+        if (saved.expandedKeys && typeof saved.expandedKeys === "object") {
+          for (var ek in saved.expandedKeys) {
+            if (Object.prototype.hasOwnProperty.call(saved.expandedKeys, ek) && saved.expandedKeys[ek]) {
+              expandedKeys[String(ek)] = true;
+            }
+          }
+        }
+        selectedFilesByKey = {};
+        if (saved.selectedFilesByKey && typeof saved.selectedFilesByKey === "object") {
+          for (var sk in saved.selectedFilesByKey) {
+            if (!Object.prototype.hasOwnProperty.call(saved.selectedFilesByKey, sk)) continue;
+            var srcSel = saved.selectedFilesByKey[sk];
+            if (!srcSel || typeof srcSel !== "object") continue;
+            var clean = {};
+            for (var fid in srcSel) {
+              if (Object.prototype.hasOwnProperty.call(srcSel, fid) && srcSel[fid] && /^\d+$/.test(String(fid))) {
+                clean[String(fid)] = true;
+              }
+            }
+            if (Object.keys(clean).length) selectedFilesByKey[String(sk)] = clean;
+          }
+        }
+        activeKey = typeof saved.activeKey === "string" ? saved.activeKey : "";
+        if (typeof saved.search === "string") searchInput.value = saved.search;
+        pendingServerFilter = typeof saved.serverFilter === "string" ? saved.serverFilter : "";
+        serverFilter.value = "";
+        var st = Number(saved.scrollTop);
+        pendingScrollRestore = isFinite(st) && st > 0 ? Math.round(st) : null;
+      }
+
+      function setActiveRow(key) {
+        activeKey = key || "";
+        var items = listBody.querySelectorAll(".item");
+        for (var i = 0; i < items.length; i++) {
+          items[i].classList.toggle("active", items[i].getAttribute("data-key") === activeKey);
+        }
+      }
+
+      function collectWindowMetrics() {
+        var m = { innerWidth: window.innerWidth, innerHeight: window.innerHeight };
+        var sx = Number(window.screenX);
+        var sy = Number(window.screenY);
+        if (isFinite(sx) && isFinite(sy)) {
+          m.screenX = sx;
+          m.screenY = sy;
+        }
+        var ow = Number(window.outerWidth);
+        var oh = Number(window.outerHeight);
+        if (isFinite(ow) && ow > 0) m.outerWidth = ow;
+        if (isFinite(oh) && oh > 0) m.outerHeight = oh;
+        var scr = window.screen || {};
+        if (typeof scr.availLeft === "number") m.availLeft = scr.availLeft;
+        if (typeof scr.availTop === "number") m.availTop = scr.availTop;
+        if (isFinite(Number(scr.width))) m.screenWidth = Number(scr.width);
+        if (isFinite(Number(scr.height))) m.screenHeight = Number(scr.height);
+        return m;
+      }
+
+      var lastMetricsKey = "";
+      function metricsKeyOf(m) {
+        return [m.screenX, m.screenY, m.innerWidth, m.innerHeight, m.outerWidth, m.outerHeight].join(",");
+      }
+
+      function showView(id) {
+        progressView.classList.toggle("active", id === "progress");
+        mainView.classList.toggle("active", id === "main");
+      }
+
+      function stopTimer() {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      }
+
+      function startTimer() {
+        stopTimer();
+        startedAt = Date.now();
+        elapsedEl.textContent = "0 с";
+        timer = setInterval(function () {
+          var sec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+          elapsedEl.textContent = sec + " с";
+        }, 500);
+      }
+
+      function escapeHtml(value) {
+        return String(value == null ? "" : value)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function badgeClass(stat) {
+        if (stat === 0 || stat === 1 || stat === 2 || stat === 3) return "ok";
+        if (stat === 4) return "warn";
+        return "";
+      }
+
+      function shortHash(hash) {
+        var h = String(hash || "");
+        return h.length > 12 ? h.slice(0, 12) + "…" : h;
+      }
+
+      function fillSettings(settings) {
+        if (!settings) return;
+        currentSettings = settings;
+        inputServers.value = settings.servers || "";
+        chkSaveDb.checked = !!settings.save_to_db;
+        chkOpenOnStart.checked = !!settings.open_on_start;
+      }
+
+      function setSettingsOpen(open) {
+        settingsOpen = !!open;
+        settingsPanel.classList.toggle("open", settingsOpen);
+        settingsNote.textContent = "";
+        if (settingsOpen) {
+          fillSettings(currentSettings);
+          inputServers.focus();
+        }
+      }
+
+      function filterTorrentsClient(list, query, server) {
+        var tokens = String(query || "").trim().toLowerCase().split(/\s+/).filter(function (t) { return t.length > 0; });
+        var srv = String(server || "").trim();
+        if (!tokens.length && !srv) return list.slice();
+        return list.filter(function (t) {
+          if (!t) return false;
+          if (srv && String(t.server || "") !== srv) return false;
+          if (!tokens.length) return true;
+          var hay = ((t.name || "") + " " + (t.title || "") + " " + (t.hash || "")).toLowerCase();
+          for (var i = 0; i < tokens.length; i++) {
+            if (hay.indexOf(tokens[i]) < 0) return false;
+          }
+          return true;
+        });
+      }
+
+      function updateServerFilter(servers) {
+        var key = servers.map(function (srv) { return ((srv && srv.url) || "") + "|" + ((srv && srv.label) || ""); }).join(";");
+        if (key === lastServerOptionsKey) return;
+        var current = serverFilter.value || pendingServerFilter || "";
+        var html = '<option value="">Все серверы</option>';
+        var found = false;
+        for (var i = 0; i < servers.length; i++) {
+          var srv = servers[i] || {};
+          var url = String(srv.url || "");
+          if (!url) continue;
+          if (url === current) found = true;
+          html += '<option value="' + escapeHtml(url) + '">' + escapeHtml(srv.label || url) + "</option>";
+        }
+        serverFilter.innerHTML = html;
+        if (pendingServerFilter && !servers.length) {
+          // Список серверов ещё не пришёл — сохраняем восстановленный фильтр до его появления.
+          serverFilter.value = "";
+          lastServerOptionsKey = key;
+          return;
+        }
+        serverFilter.value = found ? current : "";
+        if (found && current === pendingServerFilter) pendingServerFilter = "";
+        if (!found && current === pendingServerFilter) pendingServerFilter = "";
+        lastServerOptionsKey = key;
+      }
+
+      function libNormalizeLocalStatus(status) {
+        var s = String(status == null ? "" : status).toLowerCase();
+        return (s === "viewed" || s === "current") ? s : "unviewed";
+      }
+
+      function localStatusMeta(status) {
+        if (status === "viewed") {
+          return { glyph: "✓", next: "unviewed", title: "Локально: просмотрено — нажмите, чтобы снять отметку" };
+        }
+        if (status === "current") {
+          return { glyph: "▶", next: "viewed", title: "Локально: текущий (в процессе просмотра) — нажмите, чтобы отметить просмотренным" };
+        }
+        return { glyph: "○", next: "current", title: "Локально: не просмотрено — нажмите, чтобы отметить текущим" };
+      }
+
+      function playlistButtonLabelHtml(count, total, resumeNumber) {
+        if (count > 0) return 'Смотреть (<span class="sel-count">' + count + "</span>)";
+        if (resumeNumber) return "Продолжить просмотр с " + String(Number(resumeNumber));
+        return 'Смотреть (<span class="sel-count">' + total + "</span>)";
+      }
+
+      function renderLocalServerControls(localServer) {
+        localServer = localServer || {};
+        if (webBtn) {
+          if (!localServer.checked) {
+            webBtn.textContent = "Веб-интерфейс";
+            webBtn.title = "Открыть веб-интерфейс TorrServer";
+            webBtn.disabled = false;
+          } else if (!localServer.detected) {
+            webBtn.textContent = localServer.installing === "install" ? "Установка…" : "Установить TorrServer";
+            webBtn.title = "Установить TorrServer (официальный скрипт YouROK/TorrServer)";
+            webBtn.disabled = !!localServer.installing;
+          } else {
+            webBtn.textContent = "Веб-интерфейс";
+            webBtn.title = "Открыть веб-интерфейс TorrServer";
+            webBtn.disabled = false;
+          }
+        }
+        if (updateTorrServerBtn) {
+          var showUpdate = !!(localServer.checked && localServer.detected && localServer.updateAvailable);
+          updateTorrServerBtn.style.display = (showUpdate || localServer.installing === "update") ? "" : "none";
+          updateTorrServerBtn.disabled = !!localServer.installing;
+          updateTorrServerBtn.textContent = localServer.installing === "update" ? "Обновление…" : "Обновить";
+          updateTorrServerBtn.title = localServer.latestVersion
+            ? "Обновить TorrServer: " + (localServer.version || "?") + " → " + localServer.latestVersion
+            : "Обновить TorrServer";
+        }
+      }
+
+      function renderMain(state) {
+        state = state || {};
+        lastState = state;
+        var allTorrents = Array.isArray(state.torrents) ? state.torrents : [];
+        var scrollTop = listBody.scrollTop;
+        var busyKey = state.busyKey || "";
+        var removingKey = state.removingKey || "";
+        var playlistBusyKey = state.playlistBusyKey || "";
+        var loading = !!state.loading;
+        var localServer = state.localServer && typeof state.localServer === "object" ? state.localServer : {};
+        var error = state.error || localServer.error || "";
+        var servers = Array.isArray(state.servers) ? state.servers : [];
+        renderLocalServerControls(localServer);
+
+        if (state.settings && !settingsOpen) fillSettings(state.settings);
+        updateServerFilter(servers);
+        var query = searchInput.value || "";
+        var serverFilterValue = serverFilter.value || "";
+        var filterActive = !!(String(query).trim() || serverFilterValue);
+        var torrents = filterTorrentsClient(allTorrents, query, serverFilterValue);
+
+        var pills = "";
+        var okServers = 0;
+        var pendingServers = 0;
+        for (var si = 0; si < servers.length; si++) {
+          var srv = servers[si] || {};
+          var srvOk = !!srv.ok;
+          var srvPending = !!srv.pending;
+          if (srvOk) okServers++;
+          if (srvPending) pendingServers++;
+          var srvText;
+          var srvClass;
+          var srvTitle;
+          if (srvPending) {
+            srvText = (srv.label || "сервер") + " · проверка…";
+            srvClass = "";
+            srvTitle = "Проверка доступности " + (srv.label || "сервера");
+          } else if (srvOk) {
+            srvText = (srv.label || "сервер") + " · " + (srv.version || "ok");
+            srvClass = "ok";
+            srvTitle = (srv.label || "сервер") + " · " + srv.version;
+          } else {
+            srvText = (srv.label || "сервер") + " · недоступен";
+            srvClass = "err";
+            srvTitle = srv.error || srv.label || "";
+          }
+          pills += '<span class="server-pill ' + srvClass + '" title="' + escapeHtml(srvTitle) + '">' + escapeHtml(srvText) + "</span>";
+        }
+        serversList.innerHTML = pills;
+        if (servers.length) {
+          serversCount.textContent = "Серверы TorrServer: доступно " + okServers + " из " + servers.length +
+            (pendingServers ? " · проверка " + pendingServers : "");
+        } else {
+          serversCount.textContent = loading ? "Проверка серверов…" : "Серверы TorrServer не настроены";
+        }
+
+        listError.textContent = error;
+        listError.classList.toggle("show", !!error);
+        if (loading && !allTorrents.length) {
+          listCount.textContent = "Подключение к серверам…";
+        } else if (filterActive && allTorrents.length > 0) {
+          listCount.textContent = "Показано: " + torrents.length + " из " + allTorrents.length + (loading ? " · обновление…" : "");
+        } else {
+          listCount.textContent = "Торрентов: " + allTorrents.length + (loading ? " · обновление…" : "");
+        }
+        refreshBtn.disabled = loading;
+        refreshBtn.classList.toggle("loading", loading);
+        openTorrentBtn.disabled = loading;
+
+        if (!torrents.length) {
+          if (filterActive && allTorrents.length > 0) {
+            listBody.innerHTML = '<div class="empty">Ничего не найдено по фильтру.</div>';
+          } else if (loading) {
+            listBody.innerHTML = '<div class="empty">Подключение к серверам TorrServer…</div>';
+          } else if (!error) {
+            listBody.innerHTML = '<div class="empty">Список торрентов пуст.<br />Нажмите «Открыть .torrent…» или дважды щёлкните .torrent в Finder.</div>';
+          } else {
+            listBody.innerHTML = "";
+          }
+          return;
+        }
+
+        var html = "";
+        for (var i = 0; i < torrents.length; i++) {
+          var t = torrents[i] || {};
+          var tKey = t.key || ((t.server || "") + "|" + (t.hash || ""));
+          var busy = busyKey === tKey;
+          var removing = removingKey === tKey;
+          var playlistBusy = playlistBusyKey === tKey;
+          var isActive = activeKey === tKey;
+          var files = Array.isArray(t.files) ? t.files : [];
+          var expandable = files.length > 1;
+          var expanded = expandable && !!expandedKeys[tKey];
+          var selectedMap = selectedFilesByKey[tKey] || {};
+          var localMap = t.localStatuses && typeof t.localStatuses === "object" ? t.localStatuses : {};
+          var meta = "";
+          if (t.serverLabel) {
+            meta += '<span class="badge" title="' + escapeHtml(t.serverLabel) + '">' + escapeHtml(t.serverLabel) + "</span>";
+          }
+          if (t.statusLabel) {
+            meta += '<span class="badge ' + badgeClass(t.stat) + '">' + escapeHtml(t.statusLabel) + "</span>";
+          }
+          if (t.sizeLabel) {
+            meta += "<span>" + escapeHtml(t.sizeLabel) + "</span>";
+          }
+          if (t.totalPeers) {
+            meta += "<span>пиры: " + escapeHtml(String(t.totalPeers)) + "</span>";
+          }
+          if (files.length > 1) {
+            meta += "<span>файлов: " + escapeHtml(String(files.length)) + "</span>";
+          }
+          // «Градусник» локального просмотра: отметка на каждый файл торрента;
+          // просмотренные — яркие, текущий файл — стрелка. Номера — среди медиафайлов
+          // (как в resume.fileNumber и кнопке «Продолжить просмотр с N»).
+          var viewedCount = 0;
+          var mediaCount = 0;
+          var currentNumber = 0;
+          var meterTicks = "";
+          for (var mf = 0; mf < files.length; mf++) {
+            var mfile = files[mf] || {};
+            var mid = String(mfile.id);
+            var mlocal = libNormalizeLocalStatus(localMap[mid]);
+            if (mfile.media) mediaCount++;
+            if (mlocal === "viewed") viewedCount++;
+            if (mlocal === "current") {
+              currentNumber = mfile.media ? mediaCount : (mf + 1);
+              meterTicks += '<span class="view-tick current" title="Текущий файл">▶</span>';
+            } else {
+              meterTicks += '<span class="view-tick' + (mlocal === "viewed" ? " watched" : "") + '"></span>';
+            }
+          }
+          if (files.length) {
+            var meterTitle = "Локально просмотрено " + viewedCount + " из " + files.length + " файлов" +
+              (currentNumber ? ", текущий: медиафайл " + currentNumber : "");
+            meta += '<span class="view-meter" title="' + escapeHtml(meterTitle) +
+              '" aria-label="' + escapeHtml(meterTitle) + '">' + meterTicks + "</span>";
+          }
+          meta += '<span class="hash" title="' + escapeHtml(t.hash) + '">' + escapeHtml(shortHash(t.hash)) + "</span>";
+
+          var selectedCount = 0;
+          for (var sc = 0; sc < files.length; sc++) {
+            var sf = files[sc] || {};
+            if (sf.media && selectedMap[String(sf.id)]) selectedCount++;
+          }
+          // Продолжение просмотра: остановка/следующий непросмотренный медиафайл (если флажки не выбраны).
+          var resume = t.resume && t.resume.fileId !== undefined && t.resume.fileId !== null ? t.resume : null;
+          var resumeNumber = resume && isFinite(Number(resume.fileNumber)) && Number(resume.fileNumber) > 0
+            ? Math.trunc(Number(resume.fileNumber)) : 0;
+          var addBtnLabel = playlistBusy
+            ? "Добавление…"
+            : playlistButtonLabelHtml(selectedCount, mediaCount, resumeNumber);
+          var addBtnTitle = (!playlistBusy && selectedCount === 0 && resumeNumber)
+            ? "Файлы торрента в плейлист; запуск с файла " + resumeNumber
+            : "";
+
+          var toggleHtml = expandable
+            ? '<button class="icon-btn expand-btn' + (expanded ? " expanded" : "") + '" data-key="' + escapeHtml(tKey) +
+              '" title="' + (expanded ? "Свернуть файлы" : "Показать файлы торрента") + '" aria-label="Показать файлы торрента">' +
+              '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5" /></svg></button>'
+            : '<span class="expand-spacer"></span>';
+
+          var filesHtml = "";
+          if (expanded) {
+            filesHtml += '<div class="file-list">';
+            for (var fi = 0; fi < files.length; fi++) {
+              var f = files[fi] || {};
+              var fid = String(f.id);
+              var isMedia = !!f.media;
+              var checked = isMedia && !!selectedMap[fid];
+              var localStatus = libNormalizeLocalStatus(localMap[fid]);
+              var localMeta = localStatusMeta(localStatus);
+              var serverViewed = !!(t.viewedFiles && t.viewedFiles[fid]);
+              filesHtml += '<label class="file-row' + (isMedia ? "" : " non-media") +
+                (localStatus !== "unviewed" ? " local-" + localStatus : "") +
+                '" title="' + escapeHtml(f.path || "") + '">' +
+                '<input type="checkbox" class="file-check" data-key="' + escapeHtml(tKey) + '" data-file-id="' + escapeHtml(fid) + '"' +
+                (isMedia ? (checked ? " checked" : "") : " disabled") + " />" +
+                '<span class="file-path">' + escapeHtml(f.path || fid) + "</span>" +
+                '<button type="button" class="local-status-btn ' + localStatus +
+                  '" data-status="' + localStatus + '" data-next="' + localMeta.next +
+                  '" data-key="' + escapeHtml(tKey) +
+                  '" data-hash="' + escapeHtml(t.hash) + '" data-server="' + escapeHtml(t.server || "") +
+                  '" data-file-id="' + escapeHtml(fid) +
+                  '" title="' + escapeHtml(localMeta.title) +
+                  '" aria-label="' + escapeHtml(localMeta.title) + '">' + localMeta.glyph + "</button>" +
+                '<span class="file-server-mark' + (serverViewed ? " viewed" : "") +
+                  '" title="' + (serverViewed ? "На сервере: просмотрено (только чтение)" : "На сервере: не отмечено (только чтение)") +
+                  '" aria-label="' + (serverViewed ? "На сервере: просмотрено (только чтение)" : "На сервере: не отмечено (только чтение)") +
+                  '">С</span>' +
+                '<span class="file-size">' + escapeHtml(f.sizeLabel || "") + "</span>" +
+                "</label>";
+            }
+            filesHtml += "</div>";
+          }
+
+          html +=
+            '<div class="item' + (isActive ? " active" : "") + '" data-key="' + escapeHtml(tKey) +
+              '" data-hash="' + escapeHtml(t.hash) + '" data-server="' + escapeHtml(t.server || "") + '">' +
+              '<div class="item-row" title="Двойной клик — смотреть">' +
+                toggleHtml +
+                '<div class="item-main">' +
+                  '<div class="item-name" title="' + escapeHtml(t.name) + '">' + escapeHtml(t.name || t.hash) + "</div>" +
+                  '<div class="item-meta">' + meta + "</div>" +
+                "</div>" +
+                '<div class="item-actions">' +
+                  '<button class="primary add-playlist-btn" data-key="' + escapeHtml(tKey) +
+                    '" data-hash="' + escapeHtml(t.hash) + '" data-server="' + escapeHtml(t.server || "") +
+                    '" data-total-files="' + escapeHtml(String(files.length)) +
+                    '" data-resume-number="' + escapeHtml(String(resumeNumber)) + '"' +
+                    (addBtnTitle ? ' title="' + escapeHtml(addBtnTitle) + '"' : "") +
+                    (busy || busyKey || removing || playlistBusy ? " disabled" : "") + ">" +
+                    addBtnLabel +
+                  "</button>" +
+                  '<button class="icon-btn danger remove-btn" data-hash="' + escapeHtml(t.hash) + '" data-server="' + escapeHtml(t.server || "") +
+                    '" title="Удалить из TorrServer" aria-label="Удалить из TorrServer"' +
+                    (removing || busy || busyKey || playlistBusy ? " disabled" : "") + ">" +
+                    '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11" /><path d="M6 4.5V3.2c0-.4.3-.7.7-.7h2.6c.4 0 .7.3.7.7v1.3" /><path d="M4.2 4.5l.6 8.1c0 .5.4.9 1 .9h4.4c.5 0 1-.4 1-.9l.6-8.1" /><path d="M6.6 7v4" /><path d="M9.4 7v4" /></svg>' +
+                  "</button>" +
+                "</div>" +
+              "</div>" +
+              filesHtml +
+            "</div>";
+        }
+        listBody.innerHTML = html;
+        if (pendingScrollRestore !== null) {
+          listBody.scrollTop = pendingScrollRestore;
+          pendingScrollRestore = null;
+        } else {
+          listBody.scrollTop = scrollTop;
+        }
+
+        function findTorrentByKey(key) {
+          var src = (lastState && Array.isArray(lastState.torrents)) ? lastState.torrents : [];
+          for (var ti = 0; ti < src.length; ti++) {
+            var tt = src[ti] || {};
+            if ((tt.key || ((tt.server || "") + "|" + (tt.hash || ""))) === key) return tt;
+          }
+          return null;
+        }
+
+        function selectedIdsForTorrent(torrent, key) {
+          var ids = [];
+          if (!torrent || !Array.isArray(torrent.files)) return ids;
+          var map = selectedFilesByKey[key] || {};
+          for (var i = 0; i < torrent.files.length; i++) {
+            var ff = torrent.files[i] || {};
+            if (ff.media && map[String(ff.id)]) ids.push(ff.id);
+          }
+          return ids;
+        }
+
+        function triggerAddPlaylist(btn) {
+          if (!btn || btn.disabled) return;
+          var key = btn.getAttribute("data-key");
+          var hash = btn.getAttribute("data-hash");
+          var srv = btn.getAttribute("data-server");
+          var torrent = findTorrentByKey(key);
+          var ids = selectedIdsForTorrent(torrent, key);
+          var startFileId = null;
+          var startPosition = 0;
+          if (!ids.length && torrent && torrent.resume &&
+              torrent.resume.fileId !== undefined && torrent.resume.fileId !== null) {
+            startFileId = torrent.resume.fileId;
+            var rpos = Number(torrent.resume.position);
+            if (isFinite(rpos) && rpos > 0) startPosition = rpos;
+          }
+          activeKey = key;
+          sendUiStateNow();
+          btn.disabled = true;
+          send("ui-add-playlist", {
+            hash: hash, server: srv, ids: ids, activeKey: key,
+            startFileId: startFileId, startPosition: startPosition,
+          });
+        }
+
+        var removeButtons = listBody.querySelectorAll(".remove-btn");
+        for (var r = 0; r < removeButtons.length; r++) {
+          removeButtons[r].addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            var hash = this.getAttribute("data-hash");
+            var srv = this.getAttribute("data-server");
+            var item = this.closest ? this.closest(".item") : null;
+            var nameEl = item ? item.querySelector(".item-name") : null;
+            var name = nameEl ? nameEl.textContent : hash;
+            var msg = "Удалить торрент «" + name + "» из списка TorrServer";
+            if (srv) msg += " (" + srv + ")";
+            msg += "?";
+            if (!window.confirm(msg)) return;
+            send("ui-remove", { hash: hash, server: srv });
+          });
+        }
+        var expandButtons = listBody.querySelectorAll(".expand-btn");
+        for (var eb = 0; eb < expandButtons.length; eb++) {
+          expandButtons[eb].addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            var key = this.getAttribute("data-key");
+            if (expandedKeys[key]) delete expandedKeys[key];
+            else expandedKeys[key] = true;
+            setActiveRow(key);
+            sendUiStateNow();
+            if (lastState) renderMain(lastState);
+          });
+        }
+        var fileChecks = listBody.querySelectorAll(".file-check");
+        for (var fc = 0; fc < fileChecks.length; fc++) {
+          fileChecks[fc].addEventListener("change", function (ev) {
+            ev.stopPropagation();
+            var key = this.getAttribute("data-key");
+            var fid = this.getAttribute("data-file-id");
+            var map = selectedFilesByKey[key] || (selectedFilesByKey[key] = {});
+            if (this.checked) map[fid] = true;
+            else delete map[fid];
+            var itemEl = this.closest ? this.closest(".item") : null;
+            if (itemEl) {
+              var torrent = findTorrentByKey(key);
+              var count = selectedIdsForTorrent(torrent, key).length;
+              var total = torrent && Array.isArray(torrent.files)
+                ? torrent.files.filter(function (f) { return f && f.media; }).length
+                : count;
+              var btnCount = count > 0 ? count : total;
+              var btn = itemEl.querySelector(".add-playlist-btn");
+              if (btn) {
+                var st = lastState || {};
+                var isBusy = st.busyKey === key || st.removingKey === key || st.playlistBusyKey === key;
+                btn.disabled = !!isBusy;
+                var rn = Number(btn.getAttribute("data-resume-number")) || 0;
+                btn.innerHTML = playlistButtonLabelHtml(count, total, rn);
+                btn.title = (count === 0 && rn) ? ("Файлы торрента в плейлист; запуск с файла " + rn) : "";
+              }
+            }
+            setActiveRow(key);
+            scheduleUiStateSend();
+          });
+        }
+        var localStatusButtons = listBody.querySelectorAll(".local-status-btn");
+        for (var uv = 0; uv < localStatusButtons.length; uv++) {
+          localStatusButtons[uv].addEventListener("click", function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (this.disabled) return;
+            this.disabled = true;
+            send("ui-local-status", {
+              hash: this.getAttribute("data-hash"),
+              server: this.getAttribute("data-server"),
+              fileId: this.getAttribute("data-file-id"),
+              status: this.getAttribute("data-next"),
+            });
+          });
+        }
+        var addButtons = listBody.querySelectorAll(".add-playlist-btn");
+        for (var ab = 0; ab < addButtons.length; ab++) {
+          addButtons[ab].addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            triggerAddPlaylist(this);
+          });
+        }
+        var items = listBody.querySelectorAll(".item-row");
+        for (var k = 0; k < items.length; k++) {
+          items[k].addEventListener("click", function (ev) {
+            if (ev.target && ev.target.closest && ev.target.closest("button,input,label")) return;
+            var itemEl = this.closest ? this.closest(".item") : null;
+            if (!itemEl) return;
+            var key = itemEl.getAttribute("data-key");
+            if (activeKey !== key) {
+              setActiveRow(key);
+              scheduleUiStateSend();
+            }
+          });
+          items[k].addEventListener("dblclick", function (ev) {
+            var st = lastState || {};
+            if (st.busyKey || st.removingKey || st.playlistBusyKey) return;
+            if (ev.target && ev.target.closest && ev.target.closest("button,input,label")) return;
+            var itemEl = this.closest ? this.closest(".item") : null;
+            var btn = itemEl ? itemEl.querySelector(".add-playlist-btn") : null;
+            triggerAddPlaylist(btn);
+          });
+        }
+      }
+
+      refreshBtn.addEventListener("click", function () {
+        send("ui-refresh", {});
+      });
+      webBtn.addEventListener("click", function () {
+        var localServer = lastState && lastState.localServer ? lastState.localServer : {};
+        if (localServer.checked && !localServer.detected) {
+          send("ui-install-torrserver", {});
+          return;
+        }
+        send("ui-open-web", {});
+      });
+      if (updateTorrServerBtn) {
+        updateTorrServerBtn.addEventListener("click", function () {
+          send("ui-update-torrserver", {});
+        });
+      }
+      searchInput.addEventListener("input", function () {
+        if (lastState) renderMain(lastState);
+        scheduleUiStateSend();
+      });
+      serverFilter.addEventListener("change", function () {
+        if (lastState) renderMain(lastState);
+        scheduleUiStateSend();
+      });
+      listBody.addEventListener("scroll", function () {
+        scheduleUiStateSend();
+      });
+      openTorrentBtn.addEventListener("click", function () {
+        send("ui-open-torrent", {});
+      });
+      settingsBtn.addEventListener("click", function () {
+        setSettingsOpen(!settingsOpen);
+      });
+      settingsCancelBtn.addEventListener("click", function () {
+        setSettingsOpen(false);
+      });
+      if (registerTorrentBtn) {
+        registerTorrentBtn.addEventListener("click", function () {
+          if (registerTorrentBtn.disabled) return;
+          var requestId = String(Date.now()) + "-" + String(Math.floor(Math.random() * 1000000));
+          registerTorrentPendingId = requestId;
+          registerTorrentStartedAt = Date.now();
+          registerTorrentBtn.disabled = true;
+          if (registerTorrentStatus) registerTorrentStatus.textContent = "Регистрация IINA обработчиком .torrent…";
+          send("ui-register-torrent-handler", { id: requestId });
+          if (registerTorrentTimer) clearInterval(registerTorrentTimer);
+          registerTorrentTimer = setInterval(function () {
+            if (Date.now() - registerTorrentStartedAt > 65000) {
+              clearInterval(registerTorrentTimer);
+              registerTorrentTimer = null;
+              registerTorrentPendingId = "";
+              registerTorrentBtn.disabled = false;
+              if (registerTorrentStatus) registerTorrentStatus.textContent = "Регистрация не завершена. Повторите попытку.";
+            }
+          }, 500);
+        });
+      }
+      settingsSaveBtn.addEventListener("click", function () {
+        var payload = {
+          servers: inputServers.value,
+          save_to_db: !!chkSaveDb.checked,
+          open_on_start: !!chkOpenOnStart.checked,
+        };
+        setSettingsOpen(false);
+        send("ui-save-settings", payload);
+      });
+
+      if (hasIina && typeof window.iina.onMessage === "function") {
+        window.iina.onMessage("show-progress", function (data) {
+          data = data || {};
+          showView("progress");
+          if (data.reset || !timer) startTimer();
+          stageEl.textContent = data.stage || "Подготовка…";
+          detailEl.textContent = data.detail || "";
+          detailEl.title = data.detail || "";
+        });
+        window.iina.onMessage("show-list", function (data) {
+          data = data || {};
+          if (!uiStateHydrated && data.uiState) {
+            hydrateUiState(data.uiState);
+            uiStateHydrated = true;
+          }
+          showView("main");
+          stopTimer();
+          renderMain(data);
+        });
+        window.iina.onMessage("torrent-handler-result", function (data) {
+          data = data || {};
+          if (!registerTorrentPendingId || String(data.requestId || "") !== registerTorrentPendingId) return;
+          if (registerTorrentTimer) {
+            clearInterval(registerTorrentTimer);
+            registerTorrentTimer = null;
+          }
+          registerTorrentPendingId = "";
+          if (registerTorrentBtn) registerTorrentBtn.disabled = false;
+          if (!registerTorrentStatus) return;
+          var status = String(data.status || "failed");
+          var appPath = String(data.app || "/Applications/IINA.app");
+          if (status === "set") registerTorrentStatus.textContent = "Готово: IINA назначена обработчиком .torrent (" + appPath + ").";
+          else if (status === "already") registerTorrentStatus.textContent = "IINA уже назначена обработчиком .torrent (" + appPath + ").";
+          else if (status === "timeout") registerTorrentStatus.textContent = "Ожидается подтверждение macOS.";
+          else registerTorrentStatus.textContent = "Не удалось назначить обработчик .torrent" + (data.error ? ": " + data.error : ".");
+        });
+        // По запросу плагина сообщаем устоявшиеся размеры/позицию окна (сохранение размера, экрана, позиции).
+        window.iina.onMessage("ui-request-metrics", function () {
+          window.requestAnimationFrame(function () {
+            setTimeout(function () {
+              var m = collectWindowMetrics();
+              lastMetricsKey = metricsKeyOf(m);
+              send("ui-metrics", m);
+            }, 30);
+          });
+        });
+      }
+
+      var resizeNotifyTimer = null;
+      window.addEventListener("resize", function () {
+        if (resizeNotifyTimer) clearTimeout(resizeNotifyTimer);
+        resizeNotifyTimer = setTimeout(function () {
+          resizeNotifyTimer = null;
+          send("ui-resized", { width: window.innerWidth, height: window.innerHeight });
+        }, 120);
+      });
+      window.addEventListener("pagehide", function () {
+        sendUiStateNow();
+        send("ui-close", {});
+      });
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden) send("ui-visible", {});
+      });
+      window.addEventListener("focus", function () {
+        send("ui-visible", {});
+      });
+
+
+      function ready() {
+        send("ui-ready", {});
+      }
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", ready);
+      } else {
+        ready();
+      }
+    })();
+  </script>
+</body>
+
+</html>

@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+  <meta charset="UTF-8" />
+  <title>IINA to TorrServer Plugin by AiCoding</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      padding: 16px;
+      margin: 0;
+      font-size: 13px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+        Oxygen, Ubuntu, Cantarell, "Open Sans", "Helvetica Neue", sans-serif;
+    }
+
+    p {
+      margin: 0;
+    }
+
+    small,
+    .small {
+      font-size: 11px;
+    }
+
+    .secondary {
+      color: rgba(0, 0, 0, 0.5);
+    }
+
+    .pref-section {
+      margin-bottom: 12px;
+    }
+
+    button {
+      font: inherit;
+      padding: 4px 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(0, 0, 0, 0.2);
+      background: #fff;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .pref-help {
+      margin-top: 2px;
+    }
+
+    .torrent-handler-status {
+      margin-top: 6px;
+      min-height: 16px;
+    }
+
+    textarea {
+      width: 100%;
+      margin-top: 2px;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 12px;
+      resize: vertical;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="pref-section">
+    Серверы TorrServer (по одному адресу в строке):
+    <p class="small secondary pref-help">
+      По умолчанию <code>http://localhost:8090</code>. Указывайте протокол и порт, например
+      <code>http://192.168.1.10:8090</code>. Первый адрес — основной: на него загружаются новые
+      <code>.torrent</code> и открывается «Веб-интерфейс». В окне TorrServer список торрентов
+      показывается общим (микс со всех серверов).
+    </p>
+    <textarea id="servers-input" rows="4" spellcheck="false" autocomplete="off"
+      placeholder="http://localhost:8090"></textarea>
+  </div>
+
+  <div class="pref-section">
+    <label>
+      <input type="checkbox" data-type="bool" data-pref-key="save_to_db" />
+      Сохранять торренты в базе TorrServer
+    </label>
+    <p class="small secondary pref-help">
+      Передаёт поле <code>save=true</code> при загрузке: торрент сохраняется в базе TorrServer и остаётся
+      в списке после перезапуска сервера. Если выключено, поле <code>save</code> не передаётся и торрент
+      не сохраняется в базу.
+    </p>
+  </div>
+
+  <div class="pref-section">
+    <label>
+      <input type="checkbox" data-type="bool" data-pref-key="open_on_start" />
+      Загружать при запуске IINA
+    </label>
+    <p class="small secondary pref-help">
+      Открывать окно TorrServer при запуске IINA и при закрытии окна плеера после завершения просмотра.
+    </p>
+  </div>
+
+
+  <div class="pref-section">
+    <button id="btn-register-torrent" type="button">Назначить для .torrent</button>
+    <p class="small secondary pref-help torrent-handler-status" id="register-torrent-status">
+      Назначает IINA приложением по умолчанию для файлов .torrent (UTI org.bittorrent.torrent).
+    </p>
+  </div>
+
+  <script>
+    (function () {
+      var ta = document.getElementById("servers-input");
+      if (!window.iina || !window.iina.preferences || !ta) return;
+      var prefs = window.iina.preferences;
+      try {
+        prefs.get("servers", function (value) {
+          if (value !== undefined && value !== null && value !== "") {
+            ta.value = String(value);
+          }
+        });
+      } catch (e) {
+        // ignore
+      }
+      function saveServers() {
+        try {
+          prefs.set("servers", ta.value);
+          if (typeof prefs.sync === "function") prefs.sync();
+        } catch (e) {
+          // ignore
+        }
+      }
+      ta.addEventListener("change", saveServers);
+      ta.addEventListener("blur", saveServers);
+
+      var registerBtn = document.getElementById("btn-register-torrent");
+      var registerStatus = document.getElementById("register-torrent-status");
+      if (registerBtn && registerStatus && window.iina && window.iina.preferences) {
+        var regPrefs = window.iina.preferences;
+        var registerTimer = null;
+        registerBtn.addEventListener("click", function () {
+          if (registerBtn.disabled) return;
+          var requestId = String(Date.now()) + "-" + String(Math.floor(Math.random() * 1000000));
+          var started = Date.now();
+          registerBtn.disabled = true;
+          registerStatus.textContent = "Регистрация IINA обработчиком .torrent…";
+          try {
+            regPrefs.set("torrent_handler_request", requestId);
+          } catch (e) {
+            registerBtn.disabled = false;
+            registerStatus.textContent = "Не удалось передать запрос регистрации.";
+            return;
+          }
+          if (registerTimer) clearInterval(registerTimer);
+          registerTimer = setInterval(function () {
+            if (Date.now() - started > 65000) {
+              clearInterval(registerTimer);
+              registerTimer = null;
+              registerBtn.disabled = false;
+              registerStatus.textContent = "Регистрация не завершена. Проверьте IINA → Настройки → Плагины.";
+              return;
+            }
+            try {
+              regPrefs.get("torrent_handler_result", function (value) {
+                var text = String(value == null ? "" : value);
+                var prefix = requestId + "|";
+                if (text.indexOf(prefix) !== 0) return;
+                if (registerTimer) {
+                  clearInterval(registerTimer);
+                  registerTimer = null;
+                }
+                registerBtn.disabled = false;
+                var parts = text.slice(prefix.length).split("|");
+                var status = parts[0] || "failed";
+                var appPath = parts[1] || "/Applications/IINA.app";
+                var err = parts.slice(2).join("|");
+                if (status === "set") {
+                  registerStatus.textContent = "Готово: IINA назначена обработчиком .torrent (" + appPath + ").";
+                } else if (status === "already") {
+                  registerStatus.textContent = "IINA уже назначена обработчиком .torrent (" + appPath + ").";
+                } else if (status === "timeout") {
+                  registerStatus.textContent = "Ожидается подтверждение macOS. Подтвердите смену обработчика и повторите при необходимости.";
+                } else {
+                  registerStatus.textContent = "Не удалось назначить обработчик .torrent" + (err ? ": " + err : ".");
+                }
+              });
+            } catch (e) { /* ignore */ }
+          }, 400);
+        });
+      }
+    })();
+  </script>
+</body>
+
+</html>
